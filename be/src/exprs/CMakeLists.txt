@@ -135,6 +135,7 @@ set(EXPR_FILES
   udf/java/jni_arrow_func_call_stub.cpp
   udf/python/env.cpp
   udf/python/callstub.cpp
+  udf/wasm/wasm_udf.cpp
   udf/udf_call_stub.cpp
   variant_path_reader.cpp
   variant_functions.cpp
@@ -158,3 +159,17 @@ endif()
 
 ADD_BE_LIB(Expr ${EXPR_FILES})
 target_link_libraries(Expr PUBLIC Runtime ColumnSortCore Platform Geo)
+
+if (WITH_WASM_UDF)
+  # The official wasmtime C API static library, installed by thirdparty/build-thirdparty.sh wasmtime.
+  set(WASMTIME_ROOT "${THIRDPARTY_DIR}/wasmtime")
+  if (NOT EXISTS "${WASMTIME_ROOT}/lib/libwasmtime.a")
+    message(FATAL_ERROR "WITH_WASM_UDF=ON needs ${WASMTIME_ROOT}/lib/libwasmtime.a: run thirdparty/build-thirdparty.sh wasmtime")
+  endif()
+  add_library(wasmtime STATIC IMPORTED GLOBAL)
+  set_target_properties(wasmtime PROPERTIES
+      IMPORTED_LOCATION "${WASMTIME_ROOT}/lib/libwasmtime.a"
+      INTERFACE_INCLUDE_DIRECTORIES "${WASMTIME_ROOT}/include"
+      INTERFACE_LINK_LIBRARIES "dl;pthread;m")
+  target_link_libraries(Expr PUBLIC wasmtime)
+endif()

@@ -117,6 +117,7 @@ set(EXPR_TEST_FILES
     table_function/subdivide_bitmap_core_test.cpp
     udf/python/env_test.cpp
     udf/udf_call_stub_test.cpp
+    udf/wasm_udf_test.cpp
     unary_function_test.cpp
     unnest_core_test.cpp
     unnest_variant_test.cpp
@@ -163,6 +164,10 @@ set(EXPR_TEST_LINK_LIBS
 add_library(starrocks_expr_test_objs OBJECT ${EXPR_TEST_FILES})
 target_link_libraries(starrocks_expr_test_objs PRIVATE StarRocksPCH)
 set_target_properties(starrocks_expr_test_objs PROPERTIES COMPILE_FLAGS "-fno-access-control")
+if (WITH_WASM_UDF)
+    # wasm_udf_test builds its test modules with wasmtime's WAT parser.
+    target_link_libraries(starrocks_expr_test_objs PRIVATE wasmtime)
+endif()
 
 add_executable(expr_test expr_test_main.cpp $<TARGET_OBJECTS:starrocks_expr_test_objs>)
 target_link_libraries(expr_test ${EXPR_TEST_LINK_LIBS})

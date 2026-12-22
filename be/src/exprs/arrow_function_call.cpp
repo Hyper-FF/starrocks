@@ -25,6 +25,7 @@
 #include "exprs/function_context.h"
 #include "exprs/udf/java/jni_arrow_func_call_stub.h"
 #include "exprs/udf/python/callstub.h"
+#include "exprs/udf/wasm/wasm_udf.h"
 #include "gen_cpp/Types_types.h"
 #include "platform/user_function_cache.h"
 #include "runtime/current_thread.h"
@@ -34,6 +35,8 @@ namespace starrocks {
 
 struct ArrowCallStubCtx {
     DriverUDFCallStubPools stubs;
+    // WebAssembly UDFs: the compiled module, shared through UserFunctionCache by every call site.
+    std::shared_ptr<WasmUdfModule> wasm_module;
 };
 
 ArrowFunctionCallExpr::ArrowFunctionCallExpr(const TExprNode& node) : Expr(node) {}
@@ -93,6 +96,20 @@ Status ArrowFunctionCallExpr::open(RuntimeState* state, ExprContext* context,
         auto function_cache = UserFunctionCache::instance();
         UserFunctionCache::FunctionCacheDesc desc(_fn.fid, _fn.hdfs_location, _fn.checksum, _fn.binary_type,
                                                   _fn.cloud_configuration);
+        if (_fn.binary_type == TFunctionBinaryType::WASM) {
+            if (!wasm_udf_supported()) {
+                return Status::NotSupported("this BE was built without WebAssembly UDF support (WITH_WASM_UDF=OFF)");
+            }
+            // Download and compile once per BE and function version; later call sites reuse the module.
+            ASSIGN_OR_RETURN(auto cached, function_cache->load_cacheable_java_udf(
+                                                  desc, [](const std::string& path) -> StatusOr<std::any> {
+                                                      ASSIGN_OR_RETURN(auto module, compile_wasm_udf_module(path));
+                                                      return std::any(std::move(module));
+                                                  }));
+            _call_stub_ctx = std::make_shared<ArrowCallStubCtx>();
+            _call_stub_ctx->wasm_module = std::any_cast<std::shared_ptr<WasmUdfModule>>(cached.second);
+            return Status::OK();
+        }
         if (_fn.hdfs_location != "inline") {
             if (_fn.binary_type == TFunctionBinaryType::PYTHON && !_fn.service_url.empty()) {
                 // External-worker mode: don't download the zip on the BE (the remote worker can't
@@ -136,6 +153,9 @@ std::unique_ptr<UDFCallStub> ArrowFunctionCallExpr::_build_stub(int32_t driver_i
         py_func_desc.checksum = _fn.checksum;
         py_func_desc.driver_id = driver_id;
         return build_py_call_stub(context, py_func_desc);
+    }
+    if (binary_type == TFunctionBinaryType::WASM) {
+        return create_wasm_call_stub(context, _call_stub_ctx->wasm_module, _fn.scalar_fn.symbol);
     }
 #ifndef __APPLE__
     return create_error_call_stub(Status::NotFound(fmt::format("unsupported function type:{}", binary_type)));

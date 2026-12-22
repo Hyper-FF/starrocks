@@ -1110,6 +1110,8 @@ public class Function implements Writable, GsonPostProcessable {
                 return CreateFunctionStmt.TYPE_STARROCKS_JAR;
             case PYTHON:
                 return CreateFunctionStmt.TYPE_STARROCKS_PYTHON;
+            case WASM:
+                return CreateFunctionStmt.TYPE_STARROCKS_WASM;
             default:
                 return null;
         }

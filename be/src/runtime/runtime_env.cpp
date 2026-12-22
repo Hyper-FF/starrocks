@@ -279,6 +279,8 @@ Status RuntimeEnv::_init_mem_tracker(MetricRegistry* metrics) {
     // JVM heap and non-heap memory are mapped by the JVM itself rather than allocated through the
     // malloc hook, so they are invisible to the other trackers. The JVM metrics hook sets this one.
     _jvm_mem_tracker = regist_tracker(MemTrackerType::JVM, -1, process_mem_tracker());
+    // Likewise, WebAssembly UDF instances map their linear memory themselves; the UDF stubs set this one.
+    _wasm_udf_mem_tracker = regist_tracker(MemTrackerType::WASM_UDF, -1, process_mem_tracker());
     int64_t query_pool_mem_limit =
             calc_max_query_memory(_process_mem_tracker->limit(), config::query_max_memory_limit_percent);
     _query_pool_mem_tracker = regist_tracker(MemTrackerType::QUERY_POOL, query_pool_mem_limit, process_mem_tracker());

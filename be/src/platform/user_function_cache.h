@@ -63,9 +63,11 @@ public:
     using FuncType = TFunctionBinaryType::type;
     static constexpr const char* JAVA_UDF_SUFFIX = ".jar";
     static constexpr const char* PY_UDF_SUFFIX = ".py.zip";
+    static constexpr const char* WASM_UDF_SUFFIX = ".wasm";
     static constexpr FuncType UDF_TYPE_UNKNOWN = TFunctionBinaryType::BUILTIN;
     static constexpr FuncType UDF_TYPE_JAVA = TFunctionBinaryType::SRJAR;
     static constexpr FuncType UDF_TYPE_PYTHON = TFunctionBinaryType::PYTHON;
+    static constexpr FuncType UDF_TYPE_WASM = TFunctionBinaryType::WASM;
 
     using UserFunctionCacheEntryPtr = std::shared_ptr<UserFunctionCacheEntry>;
     // local_dir is the directory which contain cached library.
@@ -97,6 +99,7 @@ public:
                        std::string* libpath, const TCloudConfiguration& cloud_configuration);
 
     // Returns {cache_hit, value}. cache_hit=false means the loader was called (cache miss/populate).
+    // Not Java-specific: the WebAssembly UDF path caches its compiled module here too.
     StatusOr<std::pair<bool, std::any>> load_cacheable_java_udf(
             const FunctionCacheDesc& desc, const std::function<StatusOr<std::any>(const std::string& entry)>& loader) {
         return load_cacheable_java_udf(desc.fid, desc.url, desc.checksum, desc.function_type, loader,

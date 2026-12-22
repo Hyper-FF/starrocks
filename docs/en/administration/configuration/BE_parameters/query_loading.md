@@ -1564,6 +1564,24 @@ When this value is set to less than `0`, the system uses the product of its abso
 - Description: Whether to use anonymous mmap (`MAP_ANONYMOUS | MAP_PRIVATE`) for chunk allocation. When enabled, many VM mappings are created; you must raise `vm.max_map_count` (e.g., `echo 262144 > /proc/sys/vm/max_map_count`) and set a large `chunk_reserved_bytes_limit`, otherwise frequent map/unmap operations will cause severe performance degradation.
 - Introduced in: v3.2.0
 
+### wasm_udf_call_timeout_ms
+
+- Default: 300000
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: How long one call into a [WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md), which evaluates one batch of rows, can run. A call that runs longer is stopped, and the query fails. `0` means no limit.
+- Introduced in: -
+
+### wasm_udf_max_memory_mb
+
+- Default: 1024
+- Type: Int
+- Unit: MB
+- Is mutable: Yes
+- Description: The most memory that one instance of a [WebAssembly UDF](../../../sql-reference/sql-functions/Wasm_UDF.md) can use. Each pipeline driver that evaluates a WebAssembly UDF uses its own instance. When the UDF needs more memory, the query fails. A change applies to instances created after it.
+- Introduced in: -
+
 ### write_buffer_size
 
 - Default: 104857600
