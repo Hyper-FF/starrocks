@@ -203,7 +203,7 @@ When a module fails to compile, the queries that call it fail with the reason. T
 The following BE configuration items limit Wasm UDFs. You can change them without restarting the BE.
 
 - `wasm_udf_max_memory_mb` (default: `1024`): the most memory that one instance of a Wasm UDF can use. When the UDF needs more, the query fails.
-- `wasm_udf_call_timeout_ms` (default: `300000`): how long one call (one batch of rows) can run. When a call runs longer, it is stopped and the query fails. `0` means no limit.
+- `wasm_udf_call_timeout_ms` (default: `300000`): how long one call (one batch of rows) can run. When a call runs longer, it is stopped and the query fails. `0` means no limit. A call is also stopped within about 50 ms when its query is cancelled or times out, for example by `KILL QUERY`.
 
 A batch passes at most 64 MB of arguments to one call. A larger batch, for example of long strings, is split into several calls.
 

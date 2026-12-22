@@ -125,6 +125,7 @@ std::string WasmModuleHandle::origin() const {
 #include "runtime/current_thread.h"
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_env.h"
+#include "runtime/runtime_state.h"
 
 namespace starrocks {
 
@@ -135,8 +136,11 @@ constexpr const char* kAllocExport = "sr_alloc";
 constexpr const char* kFreeExport = "sr_free";
 constexpr const char* kInitializeExport = "_initialize";
 
-// The epoch advances on this period; call deadlines are counted in its ticks.
+// The epoch advances on this period.
 constexpr int64_t kEpochTickMs = 10;
+// A running call stops this often, in epoch ticks, to see whether its query was cancelled
+// or the call has run past wasm_udf_call_timeout_ms.
+constexpr uint64_t kCheckTicks = 5;
 // Room for one linear memory before it must move to grow. Without a guard region (see make_engine)
 // a reservation smaller than 4 GiB costs explicit bounds checks either way; this only bounds the
 // address space an instance takes, which the default (4 GiB plus guard) makes 4 GiB per instance.
@@ -191,15 +195,6 @@ public:
     }
 
     wasm_engine_t* get() const { return _engine; }
-
-    // A deadline for the store's next call, from wasm_udf_call_timeout_ms.
-    static uint64_t deadline_ticks() {
-        int64_t timeout_ms = config::wasm_udf_call_timeout_ms;
-        if (timeout_ms <= 0) {
-            return 1ULL << 62;
-        }
-        return static_cast<uint64_t>((timeout_ms + kEpochTickMs - 1) / kEpochTickMs) + 1;
-    }
 
 private:
     WasmEngine() {
@@ -649,7 +644,10 @@ namespace {
 class WasmArrowFuncCallStub final : public AbstractArrowFuncCallStub {
 public:
     WasmArrowFuncCallStub(FunctionContext* ctx, std::shared_ptr<WasmUdfModule> module, std::string symbol)
-            : AbstractArrowFuncCallStub(ctx), _module(std::move(module)), _symbol(std::move(symbol)) {}
+            : AbstractArrowFuncCallStub(ctx),
+              _module(std::move(module)),
+              _symbol(std::move(symbol)),
+              _cancelled(ctx->state() != nullptr ? &ctx->state()->cancelled_ref() : nullptr) {}
 
     ~WasmArrowFuncCallStub() override {
         if (_store != nullptr) {
@@ -669,7 +667,8 @@ public:
             return Status::InternalError(
                     fmt::format("cannot set up WASI for WebAssembly UDF {}: {}", _symbol, take_message(err, nullptr)));
         }
-        wasmtime_context_set_epoch_deadline(_cx, WasmEngine::deadline_ticks());
+        wasmtime_store_epoch_deadline_callback(_store, &WasmArrowFuncCallStub::_on_epoch_deadline, this, nullptr);
+        _start_call();
         wasm_trap_t* trap = nullptr;
         wasmtime_error_t* err = wasmtime_instance_pre_instantiate(_module->instance_pre(), _cx, &_instance, &trap);
         if (err != nullptr || trap != nullptr) {
@@ -717,7 +716,7 @@ private:
         }
 
         // A fresh budget for every call: wasm_udf_call_timeout_ms is per batch.
-        wasmtime_context_set_epoch_deadline(_cx, WasmEngine::deadline_ticks());
+        _start_call();
 
         int32_t in_ptr = 0;
         RETURN_IF_ERROR(_call(_alloc_fn, {in_len}, &in_ptr));
@@ -808,14 +807,44 @@ private:
             }
             return Status::OK();
         }
-        wasmtime_trap_code_t code;
-        bool interrupted = trap != nullptr && wasmtime_trap_code(trap, &code) && code == WASMTIME_TRAP_CODE_INTERRUPT;
         std::string message = take_message(err, trap);
-        if (interrupted) {
+        // _on_epoch_deadline stopped the call.
+        switch (_stopped) {
+        case Stop::CANCELLED:
+            return Status::Cancelled(fmt::format("WebAssembly UDF {} stopped: the query was cancelled", _symbol));
+        case Stop::TIMED_OUT:
             return Status::TimedOut(fmt::format("WebAssembly UDF {} ran longer than wasm_udf_call_timeout_ms ({} ms)",
-                                                _symbol, config::wasm_udf_call_timeout_ms));
+                                                _symbol, _timeout_ms));
+        case Stop::NONE:
+            break;
         }
         return Status::RuntimeError(fmt::format("WebAssembly UDF {} trapped: {}", _symbol, message));
+    }
+
+    // Arms the checks for the next call: the call stops when the query is cancelled or after
+    // wasm_udf_call_timeout_ms.
+    void _start_call() {
+        _stopped = Stop::NONE;
+        _timeout_ms = config::wasm_udf_call_timeout_ms;
+        _deadline_ms = _timeout_ms > 0 ? MonotonicMillis() + _timeout_ms : std::numeric_limits<int64_t>::max();
+        wasmtime_context_set_epoch_deadline(_cx, kCheckTicks);
+    }
+
+    // Called on the thread running the guest each time it reaches its epoch deadline: stops the call by
+    // returning an error, or lets it run kCheckTicks more.
+    static wasmtime_error_t* _on_epoch_deadline(const wasmtime_context_t*, void* data, uint64_t* delta,
+                                                wasmtime_update_deadline_kind_t* kind) {
+        auto* stub = static_cast<WasmArrowFuncCallStub*>(data);
+        if (stub->_cancelled != nullptr && stub->_cancelled->load(std::memory_order_acquire)) {
+            stub->_stopped = Stop::CANCELLED;
+        } else if (MonotonicMillis() >= stub->_deadline_ms) {
+            stub->_stopped = Stop::TIMED_OUT;
+        } else {
+            *delta = kCheckTicks;
+            *kind = WASMTIME_UPDATE_DEADLINE_CONTINUE;
+            return nullptr;
+        }
+        return wasmtime_error_new("WebAssembly UDF call stopped");
     }
 
     Status _check_range(int32_t ptr, int64_t len, const char* what) {
@@ -863,8 +892,15 @@ private:
         _accounted = now;
     }
 
+    enum class Stop { NONE, CANCELLED, TIMED_OUT };
+
     std::shared_ptr<WasmUdfModule> _module;
     const std::string _symbol;
+    // The query's cancellation flag; the fragment outlives its stubs.
+    const std::atomic<bool>* _cancelled;
+    int64_t _timeout_ms = 0;
+    int64_t _deadline_ms = 0;
+    Stop _stopped = Stop::NONE;
     wasmtime_store_t* _store = nullptr;
     wasmtime_context_t* _cx = nullptr;
     wasmtime_instance_t _instance{};

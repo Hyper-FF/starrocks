@@ -38,6 +38,7 @@
 
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_env.h"
+#include "runtime/runtime_state.h"
 #endif
 
 namespace starrocks {
@@ -272,6 +273,28 @@ TEST_F(WasmUdfTest, long_call_times_out) {
     auto elapsed = std::chrono::steady_clock::now() - start;
     ASSERT_TRUE(result.status().is_time_out()) << result.status();
     ASSERT_LT(elapsed, std::chrono::seconds(10));
+}
+
+TEST_F(WasmUdfTest, cancelling_the_query_stops_a_running_call) {
+    config::wasm_udf_call_timeout_ms = 0; // no timeout: only the cancel can stop the call
+    RuntimeState state;
+    _ctx->set_runtime_state(&state);
+    auto stub = create_wasm_call_stub(_ctx.get(), udf_module(), "spin");
+    std::thread canceller([&state] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        state.set_is_cancelled(true);
+    });
+    auto start = std::chrono::steady_clock::now();
+    auto result = stub->evaluate(bigint_input(10), 10);
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    canceller.join();
+    ASSERT_TRUE(result.status().is_cancelled()) << result.status();
+    ASSERT_LT(elapsed, std::chrono::seconds(10));
+
+    // A stub made while the query is cancelled stops in its first call.
+    auto late = create_wasm_call_stub(_ctx.get(), udf_module(), "spin");
+    ASSERT_TRUE(late->evaluate(bigint_input(10), 10).status().is_cancelled());
+    _ctx->set_runtime_state(nullptr);
 }
 
 TEST_F(WasmUdfTest, memory_limit_and_accounting) {
