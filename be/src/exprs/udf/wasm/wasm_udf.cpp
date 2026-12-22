@@ -99,6 +99,7 @@ std::string WasmModuleHandle::origin() const {
 #include <arrow/ipc/writer.h>
 #include <arrow/record_batch.h>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <wasi.h>
 #include <wasmtime.h>
 
@@ -110,6 +111,7 @@ std::string WasmModuleHandle::origin() const {
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -175,6 +177,56 @@ std::string take_message(wasmtime_error_t* error, wasm_trap_t* trap) {
         wasm_byte_vec_delete(&msg);
     }
     return s;
+}
+
+// A trap's message is a wasm backtrace of up to hundreds of lines followed by the cause ("Caused by:
+// wasm trap: call stack exhausted"); a client shows only its start. Puts the cause first and keeps
+// the innermost frames.
+std::string summarize_trap(const std::string& message) {
+    constexpr size_t kMaxFrames = 5;
+    std::string cause = message;
+    if (size_t at = message.rfind("Caused by:"); at != std::string::npos) {
+        cause = message.substr(at + strlen("Caused by:"));
+    }
+    auto trim = [](std::string& t) {
+        size_t b = t.find_first_not_of(" \t\n");
+        size_t e = t.find_last_not_of(" \t\n");
+        t = b == std::string::npos ? std::string() : t.substr(b, e - b + 1);
+    };
+    trim(cause);
+    if (cause.rfind("wasm trap: ", 0) == 0) {
+        cause = cause.substr(strlen("wasm trap: "));
+    }
+    // Frames look like "    3:   0x1c2 - module.wasm!function".
+    std::vector<std::string> frames;
+    size_t num_frames = 0;
+    std::istringstream lines(message);
+    for (std::string line; std::getline(lines, line);) {
+        size_t colon = line.find(':');
+        size_t dash = line.find(" - ");
+        if (colon == std::string::npos || dash == std::string::npos || dash < colon) {
+            continue;
+        }
+        std::string index = line.substr(0, colon);
+        trim(index);
+        if (index.empty() || index.find_first_not_of("0123456789") != std::string::npos) {
+            continue;
+        }
+        ++num_frames;
+        if (frames.size() < kMaxFrames) {
+            std::string frame = line.substr(dash + 3);
+            trim(frame);
+            frames.push_back(std::move(frame));
+        }
+    }
+    if (frames.empty()) {
+        return cause;
+    }
+    std::string summary = cause + " (wasm backtrace: " + fmt::format("{}", fmt::join(frames, ", "));
+    if (num_frames > frames.size()) {
+        summary += fmt::format(", ... {} more frames", num_frames - frames.size());
+    }
+    return summary + ")";
 }
 
 // The engine every module is compiled for. Its settings fit wasm into the BE process:
@@ -818,7 +870,7 @@ private:
         case Stop::NONE:
             break;
         }
-        return Status::RuntimeError(fmt::format("WebAssembly UDF {} trapped: {}", _symbol, message));
+        return Status::RuntimeError(fmt::format("WebAssembly UDF {} trapped: {}", _symbol, summarize_trap(message)));
     }
 
     // Arms the checks for the next call: the call stops when the query is cancelled or after

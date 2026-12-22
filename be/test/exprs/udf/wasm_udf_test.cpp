@@ -263,6 +263,24 @@ TEST_F(WasmUdfTest, trap_fails_the_call_not_the_process) {
     auto result = stub->evaluate(bigint_input(10), 10);
     ASSERT_FALSE(result.ok());
     ASSERT_TRUE(result.status().message().find("trapped") != std::string::npos) << result.status();
+    // The cause comes first, not the backtrace.
+    ASSERT_TRUE(result.status().message().find("trapped: wasm `unreachable` instruction executed") != std::string::npos)
+            << result.status();
+}
+
+TEST_F(WasmUdfTest, stack_overflow_traps_with_a_short_message) {
+    auto stub = create_wasm_call_stub(_ctx.get(), compile(std::string("(module") + kPrelude + R"(
+  (func $down (param $n i32) (result i32) (i32.add (call $down (local.get $n)) (i32.const 1)))
+  (func (export "recurse") (param $p i32) (param $l i32) (result i32)
+    (drop (call $down (i32.const 0))) (i32.const 0)))
+)"),
+                                      "recurse");
+    auto result = stub->evaluate(bigint_input(10), 10);
+    ASSERT_FALSE(result.ok());
+    std::string message(result.status().message());
+    ASSERT_TRUE(message.find("trapped: call stack exhausted (wasm backtrace: ") != std::string::npos) << message;
+    ASSERT_TRUE(message.find("more frames)") != std::string::npos) << message;
+    ASSERT_LT(message.size(), 1000u) << message;
 }
 
 TEST_F(WasmUdfTest, long_call_times_out) {
