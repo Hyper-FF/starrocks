@@ -116,8 +116,43 @@ static Status build_arrow_to_sr_convert_tree(const arrow::DataType& arrow_type, 
 }
 
 StatusOr<ColumnPtr> AbstractArrowFuncCallStub::evaluate(const Columns& columns, size_t row_num) {
-    // convert to columns to arrow record batch
     RETURN_IF_DCHECK_EQ_FAILED(_arg_types.size(), columns.size());
+    const size_t limit = max_batch_bytes();
+    auto bytes = [&columns](size_t from, size_t size) {
+        size_t total = 0;
+        for (const auto& column : columns) {
+            total += column->byte_size(from, size);
+        }
+        return total;
+    };
+    if (limit == 0 || row_num <= 1 || bytes(0, row_num) <= limit) {
+        return _evaluate_batch(columns, row_num);
+    }
+
+    // Too large for one call: call it on consecutive slices, each at most `limit` bytes or one row.
+    auto result = FunctionHelper::create_column(_return_type, true);
+    result->reserve(row_num);
+    for (size_t start = 0; start < row_num;) {
+        size_t size = row_num - start;
+        while (size > 1 && bytes(start, size) > limit) {
+            size = (size + 1) / 2;
+        }
+        Columns slice;
+        slice.reserve(columns.size());
+        for (const auto& column : columns) {
+            auto part = column->clone_empty();
+            part->append(*column, start, size);
+            slice.emplace_back(std::move(part));
+        }
+        ASSIGN_OR_RETURN(auto part, _evaluate_batch(slice, size));
+        result->append(*part, 0, size);
+        start += size;
+    }
+    return result;
+}
+
+StatusOr<ColumnPtr> AbstractArrowFuncCallStub::_evaluate_batch(const Columns& columns, size_t row_num) {
+    // convert to columns to arrow record batch
 
     // build input schema
     SchemaNameGenerator name_generator;

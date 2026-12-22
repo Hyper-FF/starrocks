@@ -14,6 +14,83 @@
 
 #include "exprs/udf/wasm/wasm_udf.h"
 
+#include <fmt/format.h>
+
+#include "runtime/wasm_udf_metrics.h"
+
+namespace starrocks {
+
+namespace {
+
+[[maybe_unused]] WasmUdfMetrics& wasm_udf_metrics() {
+    return WasmUdfMetrics::instance();
+}
+
+} // namespace
+
+bool WasmModuleHandle::is_ready() const {
+    return _ready.load(std::memory_order_acquire);
+}
+
+bool WasmModuleHandle::add_ready_callback(std::function<void()> callback) {
+    std::lock_guard guard(_lock);
+    if (_ready.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    _callbacks.emplace_back(std::move(callback));
+    return true;
+}
+
+void WasmModuleHandle::set_result(StatusOr<std::shared_ptr<WasmUdfModule>> result, std::string origin) {
+    std::vector<std::function<void()>> callbacks;
+    {
+        std::lock_guard guard(_lock);
+        DCHECK(!_ready.load(std::memory_order_relaxed));
+        if (result.ok()) {
+            _module = std::move(result).value();
+        } else {
+            _status = result.status();
+        }
+        _origin = std::move(origin);
+        _ready.store(true, std::memory_order_release);
+        callbacks.swap(_callbacks);
+    }
+    _ready_cv.notify_all();
+    for (auto& callback : callbacks) {
+        callback();
+    }
+}
+
+StatusOr<std::shared_ptr<WasmUdfModule>> WasmModuleHandle::module() const {
+    std::lock_guard guard(_lock);
+    if (!_ready.load(std::memory_order_relaxed)) {
+        return Status::InternalError(fmt::format("WebAssembly UDF module {} is not loaded yet", _name));
+    }
+    if (!_status.ok()) {
+        return _status;
+    }
+    return _module;
+}
+
+StatusOr<std::shared_ptr<WasmUdfModule>> WasmModuleHandle::wait(int64_t timeout_ms) {
+    {
+        std::unique_lock lock(_lock);
+        if (!_ready_cv.wait_for(lock, std::chrono::milliseconds(std::max<int64_t>(timeout_ms, 0)),
+                                [this] { return _ready.load(std::memory_order_relaxed); })) {
+            return Status::TimedOut(
+                    fmt::format("WebAssembly UDF module {} is still loading after {} ms", _name, timeout_ms));
+        }
+    }
+    return module();
+}
+
+std::string WasmModuleHandle::origin() const {
+    std::lock_guard guard(_lock);
+    return _origin;
+}
+
+} // namespace starrocks
+
 #ifdef STARROCKS_WITH_WASM_UDF
 
 #include <arrow/buffer.h>
@@ -25,16 +102,26 @@
 #include <wasi.h>
 #include <wasmtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#include "base/crypto/sha.h"
+#include "base/time/time.h"
 #include "base/utility/arrow_utils.h"
+#include "base/utility/defer_op.h"
+#include "common/config_path_fwd.h"
 #include "common/config_udf_fwd.h"
+#include "common/thread/threadpool.h"
 #include "runtime/current_thread.h"
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_env.h"
@@ -54,8 +141,17 @@ constexpr int64_t kEpochTickMs = 10;
 // a reservation smaller than 4 GiB costs explicit bounds checks either way; this only bounds the
 // address space an instance takes, which the default (4 GiB plus guard) makes 4 GiB per instance.
 constexpr uint64_t kMemoryReservation = 256ULL << 20;
+// The most bytes of arguments in one call. A call holds its input, its output and the module's working
+// copies in the instance's linear memory, which wasm_udf_max_memory_mb bounds (1 GiB by default), and
+// some guest Arrow libraries refuse larger IPC messages (arrow-go: 256 MiB).
+constexpr size_t kMaxBatchBytes = 64ULL << 20;
 // A UDF error message longer than this is cut, so a broken module cannot flood the query's error.
 constexpr size_t kMaxErrorMessageBytes = 4096;
+// A compiled module on disk is only valid for the engine that compiled it: the wasmtime version and the
+// engine settings below. Bump the suffix when those settings change.
+constexpr const char* kCompiledModuleTag = "wasmtime-" WASMTIME_VERSION "-sr1";
+// A module that failed to load is not retried by queries that come within this time.
+constexpr int64_t kRetryFailedModuleAfterMs = 60 * 1000;
 
 std::string take_message(wasmtime_error_t* error, wasm_trap_t* trap) {
     wasm_byte_vec_t msg{};
@@ -82,8 +178,9 @@ std::string take_message(wasmtime_error_t* error, wasm_trap_t* trap) {
 //   no SIGSEGV handler next to the BE's crash handler and the JVM's;
 // - no guard region and a bounded reservation (kMemoryReservation): an instance takes hundreds of MB
 //   of address space instead of more than 4 GiB;
-// - single-threaded compilation: no wasmtime thread pool inside the BE, and the compiler's memory is
-//   allocated and freed on the calling thread, so it stays on one mem tracker;
+// - parallel compilation: one module's functions compile on wasmtime's own threads (about 9x faster for
+//   a module of 15 MB). Those threads have no mem tracker, so the process tracker gets what they allocate,
+//   as it gets what the compiling thread allocates (see WasmModuleService::_load);
 // - epoch interruption: a call that runs past wasm_udf_call_timeout_ms is stopped.
 class WasmEngine {
 public:
@@ -110,7 +207,7 @@ private:
         wasmtime_config_signals_based_traps_set(config, false);
         wasmtime_config_memory_guard_size_set(config, 0);
         wasmtime_config_memory_reservation_set(config, kMemoryReservation);
-        wasmtime_config_parallel_compilation_set(config, false);
+        wasmtime_config_parallel_compilation_set(config, true);
         wasmtime_config_epoch_interruption_set(config, true);
         _engine = wasm_engine_new_with_config(config);
         _ticker = std::thread([engine = _engine] {
@@ -157,45 +254,51 @@ bool has_i32_signature(wasmtime_context_t* cx, const wasmtime_func_t& func, size
 
 class WasmUdfModule {
 public:
-    WasmUdfModule(wasmtime_module_t* module, wasmtime_instance_pre_t* pre) : _module(module), _pre(pre) {}
+    // `code_bytes`: the size of its compiled code, which wasmtime maps outside the malloc hook.
+    WasmUdfModule(wasmtime_module_t* module, wasmtime_instance_pre_t* pre, int64_t code_bytes)
+            : _module(module), _pre(pre), _code_bytes(code_bytes) {
+        if (MemTracker* tracker = RuntimeEnv::GetInstance()->wasm_udf_mem_tracker(); tracker != nullptr) {
+            tracker->consume(_code_bytes);
+        }
+    }
     ~WasmUdfModule() {
         wasmtime_instance_pre_delete(_pre);
         wasmtime_module_delete(_module);
+        if (MemTracker* tracker = RuntimeEnv::GetInstance()->wasm_udf_mem_tracker(); tracker != nullptr) {
+            tracker->release(_code_bytes);
+        }
     }
     WasmUdfModule(const WasmUdfModule&) = delete;
     WasmUdfModule& operator=(const WasmUdfModule&) = delete;
 
     // Linked once against WASI; instantiating it in a store only runs the module's start function.
     const wasmtime_instance_pre_t* instance_pre() const { return _pre; }
+    int64_t code_bytes() const { return _code_bytes; }
 
 private:
     wasmtime_module_t* _module;
     wasmtime_instance_pre_t* _pre;
+    const int64_t _code_bytes;
 };
 
 bool wasm_udf_supported() {
     return true;
 }
 
-StatusOr<std::shared_ptr<WasmUdfModule>> compile_wasm_udf_module(const std::string& path) {
+namespace {
+
+StatusOr<std::vector<uint8_t>> read_module_file(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         return Status::InternalError(fmt::format("cannot open WebAssembly UDF module {}", path));
     }
-    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
 
-    // The module is shared by every query that uses the function for as long as this BE caches it:
-    // charge it to the process, not to the query that happened to compile it.
-    MemTracker* process_tracker = RuntimeEnv::GetInstance()->process_mem_tracker();
-    SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(process_tracker);
-
-    wasm_engine_t* engine = WasmEngine::instance().get();
-    wasmtime_module_t* module = nullptr;
-    if (wasmtime_error_t* err = wasmtime_module_new(engine, bytes.data(), bytes.size(), &module)) {
-        return Status::InvalidArgument(
-                fmt::format("invalid WebAssembly UDF module {}: {}", path, take_message(err, nullptr)));
-    }
-
+// Checks that `module`, compiled or loaded from `path`, exports what the ABI needs, and links it against
+// WASI. Takes `module` over, also on failure.
+StatusOr<std::shared_ptr<WasmUdfModule>> make_udf_module(wasmtime_module_t* module, const std::string& path,
+                                                         int64_t code_bytes) {
     wasm_exporttype_vec_t exports;
     wasmtime_module_exports(module, &exports);
     bool has_memory = export_kind_is(exports, kMemoryExport, WASM_EXTERN_MEMORY);
@@ -211,7 +314,7 @@ StatusOr<std::shared_ptr<WasmUdfModule>> compile_wasm_udf_module(const std::stri
 
     // Grant WASI preview 1 so that modules built for wasm32-wasip1 (Rust std, wasi-sdk, Go) link; what
     // each store's WASI context allows is decided at instantiation, and it allows nothing.
-    wasmtime_linker_t* linker = wasmtime_linker_new(engine);
+    wasmtime_linker_t* linker = wasmtime_linker_new(WasmEngine::instance().get());
     wasmtime_error_t* err = wasmtime_linker_define_wasi(linker);
     wasmtime_instance_pre_t* pre = nullptr;
     if (err == nullptr) {
@@ -224,7 +327,321 @@ StatusOr<std::shared_ptr<WasmUdfModule>> compile_wasm_udf_module(const std::stri
                 fmt::format("WebAssembly UDF module {} imports something other than WASI preview 1: {}", path,
                             take_message(err, nullptr)));
     }
-    return std::make_shared<WasmUdfModule>(module, pre);
+    return std::make_shared<WasmUdfModule>(module, pre, code_bytes);
+}
+
+StatusOr<wasmtime_module_t*> compile_module_bytes(const std::vector<uint8_t>& bytes, const std::string& path) {
+    wasmtime_module_t* module = nullptr;
+    if (wasmtime_error_t* err =
+                wasmtime_module_new(WasmEngine::instance().get(), bytes.data(), bytes.size(), &module)) {
+        return Status::InvalidArgument(
+                fmt::format("invalid WebAssembly UDF module {}: {}", path, take_message(err, nullptr)));
+    }
+    return module;
+}
+
+} // namespace
+
+StatusOr<std::shared_ptr<WasmUdfModule>> compile_wasm_udf_module(const std::string& path) {
+    ASSIGN_OR_RETURN(auto bytes, read_module_file(path));
+    // The module is shared by every query that uses the function for as long as this BE caches it:
+    // charge it to the process, not to the query that happened to compile it.
+    SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(RuntimeEnv::GetInstance()->process_mem_tracker());
+    ASSIGN_OR_RETURN(auto* module, compile_module_bytes(bytes, path));
+    return make_udf_module(module, path, 0);
+}
+
+namespace {
+
+// Keeps the modules of the functions queries used lately in memory, and compiled modules on disk, so that
+// a module is compiled once per content and engine, not once per query or per BE start.
+//
+// In memory, by the path of the downloaded .wasm file (which names the function and its version), so that
+// acquire() needs no IO: a handle per path, ready or still loading. On disk, by the SHA-256 of the file's
+// content and the engine (kCompiledModuleTag), under user_function_dir. Loading reads only files this BE
+// wrote, never a compiled module from a user: wasmtime trusts what it deserializes.
+class WasmModuleService {
+public:
+    static WasmModuleService& instance() {
+        // Never destroyed: its pool may still be loading a module when static destructors run.
+        static auto* service = new WasmModuleService();
+        return *service;
+    }
+
+    StatusOr<std::shared_ptr<WasmModuleHandle>> acquire(const std::string& path) {
+        std::lock_guard guard(_lock);
+        const int64_t now = MonotonicMillis();
+        if (auto it = _entries.find(path); it != _entries.end()) {
+            Entry& entry = it->second;
+            if (entry.failed_at_ms == 0 || now - entry.failed_at_ms < kRetryFailedModuleAfterMs) {
+                entry.last_used_ms = now;
+                if (entry.handle->is_ready()) {
+                    wasm_udf_metrics().memory_hits.increment(1);
+                }
+                return entry.handle;
+            }
+            _entries.erase(it);
+        }
+        if (_pool == nullptr) {
+            RETURN_IF_ERROR(ThreadPoolBuilder("wasm_udf_compile")
+                                    .set_min_threads(0)
+                                    .set_max_threads(std::max(1, config::wasm_udf_compile_thread_num))
+                                    .build(&_pool));
+            // Measure (and bound) what earlier runs of the BE left on disk.
+            if (const std::string any = _disk_cache_path(""); !any.empty()) {
+                RETURN_IF_ERROR(_pool->submit_func(
+                        [dir = std::filesystem::path(any).parent_path()] { _trim_disk_cache(dir); }));
+            }
+        }
+        auto handle = std::make_shared<WasmModuleHandle>(std::filesystem::path(path).filename().string());
+        RETURN_IF_ERROR(_pool->submit_func([this, path, handle] { _load(path, handle); }));
+        _entries.emplace(path, Entry{handle, now});
+        wasm_udf_metrics().loading.increment(1);
+        return handle;
+    }
+
+private:
+    struct Entry {
+        std::shared_ptr<WasmModuleHandle> handle;
+        int64_t last_used_ms = 0;
+        // The loaded module, which entries of other paths with the same content share, and its size; once loaded.
+        const WasmUdfModule* module = nullptr;
+        int64_t code_bytes = 0;
+        // When it failed to load; 0 if it did not.
+        int64_t failed_at_ms = 0;
+    };
+
+    void _load(const std::string& path, const std::shared_ptr<WasmModuleHandle>& handle) {
+        // Shared by the queries of every function with this content: charge it to the process.
+        SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(RuntimeEnv::GetInstance()->process_mem_tracker());
+        const int64_t start = MonotonicMillis();
+        std::string origin;
+        auto result = _load_or_compile(path, handle, &origin);
+        const int64_t elapsed = MonotonicMillis() - start;
+        origin = result.ok() ? fmt::format("{} in {} ms", origin, elapsed)
+                             : fmt::format("failed in {} ms: {}", elapsed, result.status().message());
+        LOG(INFO) << "WebAssembly UDF module " << path << ": " << origin;
+        {
+            std::lock_guard guard(_lock);
+            if (auto it = _entries.find(path); it != _entries.end() && it->second.handle == handle) {
+                if (result.ok()) {
+                    it->second.module = result->get();
+                    it->second.code_bytes = (*result)->code_bytes();
+                } else {
+                    it->second.failed_at_ms = std::max<int64_t>(MonotonicMillis(), 1);
+                }
+            }
+            _evict_locked();
+        }
+        wasm_udf_metrics().loading.increment(-1);
+        if (!result.ok()) {
+            wasm_udf_metrics().failures.increment(1);
+        }
+        // Wakes the fragments that wait for it, outside the lock.
+        handle->set_result(std::move(result), std::move(origin));
+    }
+
+    StatusOr<std::shared_ptr<WasmUdfModule>> _load_or_compile(const std::string& path,
+                                                              const std::shared_ptr<WasmModuleHandle>& handle,
+                                                              std::string* origin) {
+        ASSIGN_OR_RETURN(auto bytes, read_module_file(path));
+        SHA256Digest sha;
+        sha.update(bytes.data(), bytes.size());
+        sha.digest();
+        const std::string digest = sha.hex();
+
+        // The same content as another function, or another version of this one: still loaded, or being loaded
+        // by another task, whose result this one takes. That task runs already, so waiting for it cannot starve.
+        std::shared_ptr<WasmModuleHandle> loading;
+        {
+            std::lock_guard guard(_lock);
+            if (auto it = _by_digest.find(digest); it != _by_digest.end()) {
+                if (auto module = it->second.lock(); module != nullptr) {
+                    *origin = "shared with another function";
+                    wasm_udf_metrics().memory_hits.increment(1);
+                    return module;
+                }
+            }
+            if (auto [it, inserted] = _loading_by_digest.emplace(digest, handle); !inserted) {
+                loading = it->second;
+            }
+        }
+        if (loading != nullptr) {
+            auto module = loading->wait(std::numeric_limits<int32_t>::max());
+            if (module.ok()) {
+                *origin = "shared with another function";
+                return module;
+            }
+            // It failed; this task tries on its own, without taking the content over.
+        }
+        DeferOp done([&] {
+            std::lock_guard guard(_lock);
+            if (auto it = _loading_by_digest.find(digest); it != _loading_by_digest.end() && it->second == handle) {
+                _loading_by_digest.erase(it);
+            }
+        });
+
+        const std::string cached = _disk_cache_path(digest);
+        if (!cached.empty()) {
+            std::error_code ec;
+            if (std::filesystem::exists(cached, ec)) {
+                auto size = static_cast<int64_t>(std::filesystem::file_size(cached, ec));
+                wasmtime_module_t* module = nullptr;
+                wasmtime_error_t* err =
+                        wasmtime_module_deserialize_file(WasmEngine::instance().get(), cached.c_str(), &module);
+                if (err == nullptr) {
+                    // Most recently used last, for _trim_disk_cache.
+                    std::filesystem::last_write_time(cached, std::filesystem::file_time_type::clock::now(), ec);
+                    *origin = "loaded from the disk cache";
+                    wasm_udf_metrics().disk_hits.increment(1);
+                    return _remember(digest, make_udf_module(module, path, size));
+                }
+                // Not this engine's, or damaged: compile it again, which replaces it.
+                LOG(WARNING) << "cannot load compiled WebAssembly UDF module " << cached << ", compiling " << path
+                             << " again: " << take_message(err, nullptr);
+                std::filesystem::remove(cached, ec);
+            }
+        }
+
+        const int64_t start = MonotonicMillis();
+        ASSIGN_OR_RETURN(auto* module, compile_module_bytes(bytes, path));
+        wasm_udf_metrics().compiled.increment(1);
+        wasm_udf_metrics().compile_ms.increment(MonotonicMillis() - start);
+        wasm_byte_vec_t serialized{};
+        int64_t code_bytes = 0;
+        if (wasmtime_error_t* err = wasmtime_module_serialize(module, &serialized); err == nullptr) {
+            code_bytes = static_cast<int64_t>(serialized.size);
+            if (!cached.empty()) {
+                _write_disk_cache(cached, serialized);
+            }
+            wasm_byte_vec_delete(&serialized);
+        } else {
+            LOG(WARNING) << "cannot serialize WebAssembly UDF module " << path << ": " << take_message(err, nullptr);
+        }
+        *origin = fmt::format("compiled from {} bytes", bytes.size());
+        return _remember(digest, make_udf_module(module, path, code_bytes));
+    }
+
+    StatusOr<std::shared_ptr<WasmUdfModule>> _remember(const std::string& digest,
+                                                       StatusOr<std::shared_ptr<WasmUdfModule>> module) {
+        if (module.ok()) {
+            std::lock_guard guard(_lock);
+            _by_digest[digest] = *module;
+        }
+        return module;
+    }
+
+    // Drops the modules used least recently while those in memory take more than wasm_udf_module_cache_mb,
+    // and the failures old enough to be retried. A dropped module lives on in the queries that use it.
+    void _evict_locked() {
+        const int64_t now = MonotonicMillis();
+        for (auto it = _entries.begin(); it != _entries.end();) {
+            bool retry = it->second.failed_at_ms != 0 && now - it->second.failed_at_ms >= kRetryFailedModuleAfterMs;
+            it = retry ? _entries.erase(it) : std::next(it);
+        }
+        // Each module once, however many paths share it.
+        auto loaded_bytes = [this] {
+            std::unordered_set<const WasmUdfModule*> counted;
+            int64_t total = 0;
+            for (const auto& [_, entry] : _entries) {
+                if (entry.module != nullptr && counted.insert(entry.module).second) {
+                    total += entry.code_bytes;
+                }
+            }
+            return total;
+        };
+        const int64_t limit = std::max<int64_t>(config::wasm_udf_module_cache_mb, 0) << 20;
+        int64_t total = loaded_bytes();
+        while (total > limit) {
+            auto victim = _entries.end();
+            for (auto it = _entries.begin(); it != _entries.end(); ++it) {
+                if (it->second.module != nullptr &&
+                    (victim == _entries.end() || it->second.last_used_ms < victim->second.last_used_ms)) {
+                    victim = it;
+                }
+            }
+            if (victim == _entries.end()) {
+                break;
+            }
+            _entries.erase(victim);
+            total = loaded_bytes();
+        }
+        for (auto it = _by_digest.begin(); it != _by_digest.end();) {
+            it = it->second.expired() ? _by_digest.erase(it) : std::next(it);
+        }
+        wasm_udf_metrics().memory_bytes.set_value(total);
+    }
+
+    // Empty if the disk cache is off (wasm_udf_disk_cache_mb <= 0).
+    static std::string _disk_cache_path(const std::string& digest) {
+        if (config::wasm_udf_disk_cache_mb <= 0 || config::user_function_dir.empty()) {
+            return {};
+        }
+        return fmt::format("{}/wasm_cache/{}.{}.cwasm", config::user_function_dir, digest, kCompiledModuleTag);
+    }
+
+    // Writes a temporary file and renames it, so that a reader never sees a partial module. Failing to
+    // cache only costs a compilation later.
+    void _write_disk_cache(const std::string& cached, const wasm_byte_vec_t& serialized) {
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::path(cached).parent_path();
+        std::filesystem::create_directories(dir, ec);
+        const std::string tmp = fmt::format("{}.tmp.{}", cached, static_cast<uint64_t>(pthread_self()));
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            out.write(serialized.data, static_cast<std::streamsize>(serialized.size));
+            out.close();
+            if (!out) {
+                LOG(WARNING) << "cannot write compiled WebAssembly UDF module " << tmp;
+                std::filesystem::remove(tmp, ec);
+                return;
+            }
+        }
+        std::filesystem::rename(tmp, cached, ec);
+        if (ec) {
+            LOG(WARNING) << "cannot write compiled WebAssembly UDF module " << cached << ": " << ec.message();
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
+        _trim_disk_cache(dir);
+    }
+
+    // Removes the compiled modules used least recently while they take more than wasm_udf_disk_cache_mb.
+    static void _trim_disk_cache(const std::filesystem::path& dir) {
+        std::error_code ec;
+        std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>> files;
+        int64_t total = 0;
+        for (const auto& item : std::filesystem::directory_iterator(dir, ec)) {
+            if (item.path().extension() != ".cwasm") {
+                continue;
+            }
+            total += static_cast<int64_t>(item.file_size(ec));
+            files.emplace_back(item.last_write_time(ec), item.path());
+        }
+        std::sort(files.begin(), files.end());
+        const int64_t limit = std::max<int64_t>(config::wasm_udf_disk_cache_mb, 0) << 20;
+        for (const auto& [_, file] : files) {
+            if (total <= limit) {
+                break;
+            }
+            total -= static_cast<int64_t>(std::filesystem::file_size(file, ec));
+            std::filesystem::remove(file, ec);
+        }
+        wasm_udf_metrics().disk_bytes.set_value(total);
+    }
+
+    std::mutex _lock;
+    std::unordered_map<std::string, Entry> _entries;
+    std::unordered_map<std::string, std::weak_ptr<WasmUdfModule>> _by_digest;
+    // The task loading each content, for the tasks of other paths with the same content.
+    std::unordered_map<std::string, std::shared_ptr<WasmModuleHandle>> _loading_by_digest;
+    std::unique_ptr<ThreadPool> _pool;
+};
+
+} // namespace
+
+StatusOr<std::shared_ptr<WasmModuleHandle>> acquire_wasm_udf_module(const std::string& path) {
+    return WasmModuleService::instance().acquire(path);
 }
 
 namespace {
@@ -281,6 +698,8 @@ public:
     }
 
 protected:
+    size_t max_batch_bytes() const override { return kMaxBatchBytes; }
+
     StatusOr<std::shared_ptr<RecordBatch>> do_evaluate(RecordBatch&& batch) override {
         auto status_or = _evaluate(batch);
         // Account for the memory the call made the instance grow, whatever its outcome.
@@ -485,6 +904,10 @@ static Status not_built() {
 }
 
 StatusOr<std::shared_ptr<WasmUdfModule>> compile_wasm_udf_module(const std::string& path) {
+    return not_built();
+}
+
+StatusOr<std::shared_ptr<WasmModuleHandle>> acquire_wasm_udf_module(const std::string& path) {
     return not_built();
 }
 

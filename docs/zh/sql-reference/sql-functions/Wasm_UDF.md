@@ -183,6 +183,21 @@ FE 不运行模块，因此模块未导出上述函数的问题只会在查询�
 
 输入 Batch 的各列以及结果列使用的 Arrow 类型与 [Python UDF](./Python_UDF.md) 矢量化输入相同。例如，`BIGINT` 以 Arrow `Int64` 传递，`VARCHAR` 以 Arrow `Utf8` 传递。结果列必须使用函数返回类型对应的 Arrow 类型。
 
+Arrow `Utf8` 存放 UTF-8 文本，大多数 Arrow 库在读取 Batch 时会检查这一点。因此，不是合法 UTF-8 的 `VARCHAR` 值可能导致调用失败，报错来自 UDF 中的 Arrow 库。
+
+## 编译与缓存
+
+BE 需要先把模块编译为机器码，查询才能调用它。几百 KB 的模块编译不到一秒，超过 10 MB 的模块需要数秒。编译在后台进行：调用尚未编译模块的查询会先等待编译完成再开始执行。等待时间在 Query Profile 中计入 `PreconditionBlockTime`，同时信息字段 `WasmUdfModule(<symbol>)` 说明该模块是新编译的、从磁盘缓存加载的，还是已在内存中。
+
+每个模块在 BE 上只编译一次：
+
+- BE 在内存中为后续查询保留编译好的模块，上限为 `wasm_udf_module_cache_mb`（默认值：`1024`）。
+- BE 在 `user_function_dir` 目录下保留编译好的模块，上限为 `wasm_udf_disk_cache_mb`（默认值：`4096`），BE 重启后无需重新编译。
+- 由同一个 `.wasm` 文件创建的多个函数共用一个编译好的模块。
+- 同时编译的模块数不超过 `wasm_udf_compile_thread_num`（默认值：`2`）。
+
+模块编译失败时，调用它的查询会失败并返回原因。一分钟内 BE 不会再次编译该模块。
+
 ## 限制
 
 以下 BE 配置项限制 Wasm UDF，修改无需重启 BE。
@@ -190,4 +205,6 @@ FE 不运行模块，因此模块未导出上述函数的问题只会在查询�
 - `wasm_udf_max_memory_mb`（默认值：`1024`）：Wasm UDF 单个实例最多可使用的内存。UDF 需要更多内存时，查询失败。
 - `wasm_udf_call_timeout_ms`（默认值：`300000`）：单次调用（一批数据行）的最长运行时间。超时的调用会被中止，查询失败。`0` 表示不限制。
 
-每个执行 Wasm UDF 的 Pipeline Driver 使用各自的模块实例，以便并行调用。这些实例的内存由 BE 内存 Tracker `wasm_udf` 统计。
+单次调用传入的参数最多 64 MB。更大的 Batch（例如包含长字符串）会拆分为多次调用。
+
+每个执行 Wasm UDF 的 Pipeline Driver 使用各自的模块实例，以便并行调用。这些实例的内存以及已加载模块的编译代码由 BE 内存 Tracker `wasm_udf` 统计。

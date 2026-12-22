@@ -315,6 +315,16 @@ Status PipelineDriver::prepare(RuntimeState* runtime_state) {
         _operator_stages[op->get_id()] = OperatorStage::PREPARED;
     }
 
+    // The fragment's AsyncPreconditions were all added while it prepared its pipelines, before this driver prepares.
+    _async_preconditions = &runtime_state->async_preconditions();
+    _has_async_preconditions = !_async_preconditions->empty();
+    _all_async_preconditions_ready = !_has_async_preconditions;
+    if (_has_async_preconditions && runtime_state->enable_event_scheduler()) {
+        // Woken through a fragment its query still holds (see FragmentExecutor), so the observer is alive.
+        auto* observer = this->observer();
+        _async_preconditions->add_waiter([observer]() { observer->source_trigger(); });
+    }
+
     // Driver has no dependencies always sets _all_dependencies_ready to true;
     _all_dependencies_ready = _dependencies.empty() && !_pipeline_event->need_wait_dependencies_finished();
     // Driver has no local rf to wait for completion always sets _all_local_rf_ready to true;

@@ -54,8 +54,12 @@ public:
 
 protected:
     virtual StatusOr<std::shared_ptr<RecordBatch>> do_evaluate(RecordBatch&& batch) = 0;
+    // The most bytes of arguments to pass in one do_evaluate(); evaluate() splits a larger chunk by rows (a row
+    // larger than this goes alone). 0: no limit.
+    virtual size_t max_batch_bytes() const { return 0; }
 
 private:
+    StatusOr<ColumnPtr> _evaluate_batch(const Columns& columns, size_t row_num);
     StatusOr<ColumnPtr> _convert_arrow_to_native(const arrowArray& arrow_batch, const arrowField& field_type);
 
     const std::vector<TypeDescriptor> _arg_types;

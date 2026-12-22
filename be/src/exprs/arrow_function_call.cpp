@@ -15,12 +15,14 @@
 #include "exprs/arrow_function_call.h"
 
 #include <memory>
+#include <mutex>
 
 #include "base/format.h"
 #include "column/chunk.h"
 #include "column/column.h"
 #include "column/column_helper.h"
 #include "column/vectorized_fwd.h"
+#include "common/runtime_profile.h"
 #include "exprs/expr_context.h"
 #include "exprs/function_context.h"
 #include "exprs/udf/java/jni_arrow_func_call_stub.h"
@@ -30,13 +32,15 @@
 #include "platform/user_function_cache.h"
 #include "runtime/current_thread.h"
 #include "runtime/java/java_runtime.h"
+#include "runtime/runtime_state.h"
 
 namespace starrocks {
 
 struct ArrowCallStubCtx {
     DriverUDFCallStubPools stubs;
-    // WebAssembly UDFs: the compiled module, shared through UserFunctionCache by every call site.
-    std::shared_ptr<WasmUdfModule> wasm_module;
+    // WebAssembly UDFs: the module, loaded by a background pool while the fragment's drivers wait for it.
+    std::shared_ptr<WasmModuleHandle> wasm_module;
+    std::once_flag wasm_module_reported;
 };
 
 ArrowFunctionCallExpr::ArrowFunctionCallExpr(const TExprNode& node) : Expr(node) {}
@@ -100,14 +104,18 @@ Status ArrowFunctionCallExpr::open(RuntimeState* state, ExprContext* context,
             if (!wasm_udf_supported()) {
                 return Status::NotSupported("this BE was built without WebAssembly UDF support (WITH_WASM_UDF=OFF)");
             }
-            // Download and compile once per BE and function version; later call sites reuse the module.
-            ASSIGN_OR_RETURN(auto cached, function_cache->load_cacheable_java_udf(
-                                                  desc, [](const std::string& path) -> StatusOr<std::any> {
-                                                      ASSIGN_OR_RETURN(auto module, compile_wasm_udf_module(path));
-                                                      return std::any(std::move(module));
-                                                  }));
+            // Download it here, like any other UDF; compile it in the background, for which the fragment's drivers
+            // wait in PRECONDITION_BLOCK. Preparing the fragment must not wait: it runs in the RPC that delivers it.
+            RETURN_IF_ERROR(function_cache->get_libpath(desc, &_lib_path));
+            ASSIGN_OR_RETURN(auto handle, acquire_wasm_udf_module(_lib_path));
+            if (handle->is_ready()) {
+                // A module that failed to load a moment ago fails this query now.
+                RETURN_IF_ERROR(handle->module().status());
+            } else {
+                state->async_preconditions().add(handle);
+            }
             _call_stub_ctx = std::make_shared<ArrowCallStubCtx>();
-            _call_stub_ctx->wasm_module = std::any_cast<std::shared_ptr<WasmUdfModule>>(cached.second);
+            _call_stub_ctx->wasm_module = std::move(handle);
             return Status::OK();
         }
         if (_fn.hdfs_location != "inline") {
@@ -155,7 +163,18 @@ std::unique_ptr<UDFCallStub> ArrowFunctionCallExpr::_build_stub(int32_t driver_i
         return build_py_call_stub(context, py_func_desc);
     }
     if (binary_type == TFunctionBinaryType::WASM) {
-        return create_wasm_call_stub(context, _call_stub_ctx->wasm_module, _fn.scalar_fn.symbol);
+        auto& handle = _call_stub_ctx->wasm_module;
+        // Ready, unless this expression runs where no driver waited for it.
+        auto module = handle->is_ready() ? handle->module()
+                                         : handle->wait(int64_t{_runtime_state->query_options().query_timeout} * 1000);
+        if (!module.ok()) {
+            return create_error_call_stub(module.status());
+        }
+        std::call_once(_call_stub_ctx->wasm_module_reported, [&] {
+            _runtime_state->runtime_profile()->add_info_string(fmt::format("WasmUdfModule({})", _fn.scalar_fn.symbol),
+                                                               handle->origin());
+        });
+        return create_wasm_call_stub(context, std::move(module).value(), _fn.scalar_fn.symbol);
     }
 #ifndef __APPLE__
     return create_error_call_stub(Status::NotFound(fmt::format("unsupported function type:{}", binary_type)));

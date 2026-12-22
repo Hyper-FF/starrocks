@@ -183,6 +183,21 @@ The FE does not run the module, so a module that does not export the functions a
 
 The columns of the input batch, and the result column, use the same Arrow types as the vectorized input of [Python UDFs](./Python_UDF.md#mapping-between-sql-data-types-and-python-data-types). For example, `BIGINT` is passed as Arrow `Int64`, and `VARCHAR` as Arrow `Utf8`. The result column must have the Arrow type of the return type of the function.
 
+Arrow `Utf8` holds UTF-8 text, and most Arrow libraries check that it does when they read a batch. A `VARCHAR` value that is not valid UTF-8 can then fail the call, with the error of the library in the UDF.
+
+## Compilation and caching
+
+A BE compiles a module to machine code before a query can call it. Compiling takes from less than a second for a module of a few hundred KB to several seconds for a module of more than 10 MB. It runs in the background: a query that calls a module not compiled yet waits for it before it starts, and the wait is reported in the query profile as `PreconditionBlockTime`, next to the info string `WasmUdfModule(<symbol>)`, which says whether the module was compiled, loaded from the disk cache, or already loaded.
+
+The BE compiles each module once:
+
+- It keeps compiled modules in memory for later queries, up to `wasm_udf_module_cache_mb` (default: `1024`).
+- It keeps compiled modules on disk, in the directory of `user_function_dir`, up to `wasm_udf_disk_cache_mb` (default: `4096`), so that it does not compile them again after a restart.
+- Functions created from the same `.wasm` file share one compiled module.
+- At most `wasm_udf_compile_thread_num` (default: `2`) modules compile at the same time.
+
+When a module fails to compile, the queries that call it fail with the reason. The BE does not compile it again for one minute.
+
 ## Limits
 
 The following BE configuration items limit Wasm UDFs. You can change them without restarting the BE.
@@ -190,4 +205,6 @@ The following BE configuration items limit Wasm UDFs. You can change them withou
 - `wasm_udf_max_memory_mb` (default: `1024`): the most memory that one instance of a Wasm UDF can use. When the UDF needs more, the query fails.
 - `wasm_udf_call_timeout_ms` (default: `300000`): how long one call (one batch of rows) can run. When a call runs longer, it is stopped and the query fails. `0` means no limit.
 
-Each pipeline driver that evaluates a Wasm UDF uses its own instance of the module, so that calls run in parallel. The memory of these instances is reported by the BE memory tracker `wasm_udf`.
+A batch passes at most 64 MB of arguments to one call. A larger batch, for example of long strings, is split into several calls.
+
+Each pipeline driver that evaluates a Wasm UDF uses its own instance of the module, so that calls run in parallel. The memory of these instances, and the compiled code of loaded modules, is reported by the BE memory tracker `wasm_udf`.

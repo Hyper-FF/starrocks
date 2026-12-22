@@ -985,6 +985,20 @@ Status FragmentExecutor::_prepare_pipeline_driver(ExecEnv* exec_env, const Unifi
     }
     runtime_state->set_enable_event_scheduler(_fragment_ctx->enable_event_scheduler());
 
+    // An AsyncPrecondition (e.g. a UDF module being compiled) becomes ready on a thread outside the query, also after
+    // the query or this fragment is gone. Its waker reaches the drivers only through a fragment the query still holds:
+    // the fragment owns them, and one that failed to prepare has left the query.
+    runtime_state->async_preconditions().set_waker(
+            [weak_query = _query_ctx->weak_from_this(), fragment_id = _fragment_ctx->fragment_instance_id()]() {
+                auto query = weak_query.lock();
+                if (query == nullptr) {
+                    return;
+                }
+                if (auto fragment = query->fragment_mgr()->get(fragment_id); fragment != nullptr) {
+                    fragment->runtime_state()->async_preconditions().wake_waiters();
+                }
+            });
+
     RETURN_IF_ERROR(_fragment_ctx->prepare_all_pipelines());
 
     // Set morsel_queue_factory to pipeline.
