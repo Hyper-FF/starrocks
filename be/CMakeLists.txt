@@ -266,7 +266,7 @@ if (APPLE AND WITH_CONNECTOR_LANCE)
 endif()
 
 if (APPLE AND WITH_WASM_UDF)
-    message(FATAL_ERROR "WebAssembly UDFs are supported only on Linux (x86_64/ARM64, glibc >= 2.28)")
+    message(FATAL_ERROR "WebAssembly UDFs are supported only on Linux (x86_64/ARM64, glibc >= 2.17)")
 endif()
 
 # Check gcc
