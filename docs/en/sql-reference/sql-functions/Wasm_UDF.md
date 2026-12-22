@@ -207,4 +207,4 @@ The following BE configuration items limit Wasm UDFs. You can change them withou
 
 A batch passes at most 64 MB of arguments to one call. A larger batch, for example of long strings, is split into several calls.
 
-Each pipeline driver that evaluates a Wasm UDF uses its own instance of the module, so that calls run in parallel. The memory of these instances, and the compiled code of loaded modules, is reported by the BE memory tracker `wasm_udf`.
+Each pipeline driver that evaluates a Wasm UDF uses its own instance of the module, so that calls run in parallel. The memory of these instances counts in the memory of their queries, so `query_mem_limit` and resource groups also bound it; the metric `wasm_udf_instance_memory_bytes` shows their total. The compiled code of loaded modules is reported by the BE memory tracker `wasm_udf`.

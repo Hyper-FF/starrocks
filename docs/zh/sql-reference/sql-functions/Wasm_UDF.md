@@ -207,4 +207,4 @@ BE 需要先把模块编译为机器码，查询才能调用它。几百 KB 的�
 
 单次调用传入的参数最多 64 MB。更大的 Batch（例如包含长字符串）会拆分为多次调用。
 
-每个执行 Wasm UDF 的 Pipeline Driver 使用各自的模块实例，以便并行调用。这些实例的内存以及已加载模块的编译代码由 BE 内存 Tracker `wasm_udf` 统计。
+每个执行 Wasm UDF 的 Pipeline Driver 使用各自的模块实例，以便并行调用。这些实例的内存计入所属查询的内存，因此同样受 `query_mem_limit` 和资源组的限制；指标 `wasm_udf_instance_memory_bytes` 显示其总量。已加载模块的编译代码由 BE 内存 Tracker `wasm_udf` 统计。

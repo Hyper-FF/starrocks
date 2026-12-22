@@ -18,7 +18,7 @@
 
 namespace starrocks {
 
-// The counters of the WebAssembly UDF module cache (exprs/udf/wasm). Here, below Expr, so that the BE installs them
+// The counters of WebAssembly UDFs (exprs/udf/wasm): the module cache and the instances' memory. Here, below Expr, so that the BE installs them
 // at start without depending on Expr.
 struct WasmUdfMetrics {
     static WasmUdfMetrics& instance() {
@@ -35,6 +35,7 @@ struct WasmUdfMetrics {
         registry->register_metric("wasm_udf_module_loading", &loading);
         registry->register_metric("wasm_udf_module_memory_cache_bytes", &memory_bytes);
         registry->register_metric("wasm_udf_module_disk_cache_bytes", &disk_bytes);
+        registry->register_metric("wasm_udf_instance_memory_bytes", &instance_memory_bytes);
     }
 
     // Modules compiled, and the milliseconds that took.
@@ -50,6 +51,8 @@ struct WasmUdfMetrics {
     // The compiled code kept in memory, and on disk.
     METRIC_DEFINE_INT_GAUGE(memory_bytes, MetricUnit::BYTES);
     METRIC_DEFINE_INT_GAUGE(disk_bytes, MetricUnit::BYTES);
+    // The linear memory of all instances, which their queries' mem trackers are also charged with.
+    METRIC_DEFINE_INT_GAUGE(instance_memory_bytes, MetricUnit::BYTES);
 };
 
 } // namespace starrocks

@@ -339,6 +339,26 @@ TEST_F(WasmUdfTest, memory_limit_and_accounting) {
     ASSERT_EQ(before, tracker->consumption());
 }
 
+TEST_F(WasmUdfTest, linear_memory_is_charged_to_the_fragment_instance) {
+    RuntimeState state;
+    state.init_instance_mem_tracker();
+    _ctx->set_runtime_state(&state);
+    MemTracker* process_wide = RuntimeEnv::GetInstance()->wasm_udf_mem_tracker();
+    int64_t process_wide_before = process_wide->consumption();
+    std::shared_ptr<MemTracker> instance = state.instance_mem_tracker_ptr();
+
+    config::wasm_udf_max_memory_mb = 64;
+    auto stub = create_wasm_call_stub(_ctx.get(), udf_module(), "grow");
+    ASSERT_OK(stub->evaluate(bigint_input(10), 10).status());
+    ASSERT_GE(instance->consumption(), 32LL << 20);
+    ASSERT_EQ(process_wide_before, process_wide->consumption());
+
+    // The stub keeps the tracker, and releases its charge when destroyed, even after the fragment.
+    _ctx->set_runtime_state(nullptr);
+    stub.reset();
+    ASSERT_EQ(0, instance->consumption());
+}
+
 // Arguments larger than one call may take are passed in several calls, each fitting in the instance.
 TEST_F(WasmUdfTest, large_input_is_split_into_calls) {
     // About 108 MB of arguments: more than the instance may hold at once.

@@ -699,7 +699,8 @@ public:
             : AbstractArrowFuncCallStub(ctx),
               _module(std::move(module)),
               _symbol(std::move(symbol)),
-              _cancelled(ctx->state() != nullptr ? &ctx->state()->cancelled_ref() : nullptr) {}
+              _cancelled(ctx->state() != nullptr ? &ctx->state()->cancelled_ref() : nullptr),
+              _mem_tracker(ctx->state() != nullptr ? ctx->state()->instance_mem_tracker_ptr() : nullptr) {}
 
     ~WasmArrowFuncCallStub() override {
         if (_store != nullptr) {
@@ -927,11 +928,13 @@ private:
     }
 
     // Linear memory is mapped by wasmtime, not allocated through the malloc hook, so no mem tracker
-    // sees it on its own. Charge it to the process-level wasm_udf tracker; a memory never shrinks, so
-    // the charge only grows until the stub is destroyed. The tracker, not the query's, because the stub
-    // is pooled and may be destroyed on any thread.
+    // sees it on its own. Charge it to the mem tracker of the fragment instance the stub serves, so
+    // that it counts in the query's memory and its limit; a memory never shrinks, so the charge only
+    // grows until the stub is destroyed. The stub holds the tracker: it may be destroyed on any thread.
+    // Without a fragment (in tests), the process-level wasm_udf tracker takes the charge.
     void _account_linear_memory(size_t bytes) {
-        MemTracker* tracker = RuntimeEnv::GetInstance()->wasm_udf_mem_tracker();
+        MemTracker* tracker =
+                _mem_tracker != nullptr ? _mem_tracker.get() : RuntimeEnv::GetInstance()->wasm_udf_mem_tracker();
         if (tracker == nullptr) {
             return;
         }
@@ -941,6 +944,7 @@ private:
         } else if (now < _accounted) {
             tracker->release(_accounted - now);
         }
+        wasm_udf_metrics().instance_memory_bytes.increment(now - _accounted);
         _accounted = now;
     }
 
@@ -950,6 +954,8 @@ private:
     const std::string _symbol;
     // The query's cancellation flag; the fragment outlives its stubs.
     const std::atomic<bool>* _cancelled;
+    // Charged with the instance's linear memory; nullptr for the process-level wasm_udf tracker.
+    const std::shared_ptr<MemTracker> _mem_tracker;
     int64_t _timeout_ms = 0;
     int64_t _deadline_ms = 0;
     Stop _stopped = Stop::NONE;
