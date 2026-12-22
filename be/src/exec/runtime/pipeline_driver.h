@@ -422,6 +422,8 @@ public:
     void verify_block_reason_covered();
 
     bool local_prepare_is_done() const { return _local_prepare_is_done.load(std::memory_order_acquire); }
+    // Starts waiting for the fragment's AsyncPreconditions; called when the driver is submitted.
+    void attach_async_preconditions();
 
 protected:
     PipelineDriver();

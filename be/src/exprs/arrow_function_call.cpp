@@ -18,6 +18,7 @@
 #include <mutex>
 
 #include "base/format.h"
+#include "base/time/time.h"
 #include "column/chunk.h"
 #include "column/column.h"
 #include "column/column_helper.h"
@@ -164,9 +165,29 @@ std::unique_ptr<UDFCallStub> ArrowFunctionCallExpr::_build_stub(int32_t driver_i
     }
     if (binary_type == TFunctionBinaryType::WASM) {
         auto& handle = _call_stub_ctx->wasm_module;
-        // Ready, unless this expression runs where no driver waited for it.
-        auto module = handle->is_ready() ? handle->module()
-                                         : handle->wait(int64_t{_runtime_state->query_options().query_timeout} * 1000);
+        // Ready, unless this expression runs where no driver waited for it (it was opened after its
+        // drivers were submitted): then wait here, until the query is cancelled or times out.
+        auto module = [&]() -> StatusOr<std::shared_ptr<WasmUdfModule>> {
+            if (handle->is_ready()) {
+                return handle->module();
+            }
+            const int64_t timeout_ms = int64_t{_runtime_state->query_options().query_timeout} * 1000;
+            const int64_t start_ms = MonotonicMillis();
+            constexpr int64_t kCancelCheckMs = 100;
+            while (true) {
+                auto result = handle->wait(kCancelCheckMs);
+                if (handle->is_ready()) {
+                    return result;
+                }
+                if (int64_t waited_ms = MonotonicMillis() - start_ms; waited_ms >= timeout_ms) {
+                    return Status::TimedOut(fmt::format("WebAssembly UDF module {} is still loading after {} ms",
+                                                        handle->name(), waited_ms));
+                }
+                if (_runtime_state->is_cancelled()) {
+                    return Status::Cancelled("query cancelled while its WebAssembly UDF module was loading");
+                }
+            }
+        }();
         if (!module.ok()) {
             return create_error_call_stub(module.status());
         }
