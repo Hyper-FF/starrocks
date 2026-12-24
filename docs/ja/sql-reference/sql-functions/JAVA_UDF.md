@@ -574,6 +574,15 @@ DROP [GLOBAL] FUNCTION <function_name>(arg_type [, ...]);
 
 > **NOTE**
 >
+> 可変引数を取らない Scalar UDF の `evaluate` メソッドでは、BOOLEAN、TINYINT、
+> SMALLINT、INT、BIGINT、FLOAT、DOUBLE のパラメータまたは戻り値にプリミティブ型
+> （`boolean`、`byte`、`short`、`int`、`long`、`float`、`double`）も使用できます。
+> プリミティブ型のパラメータは NULL を取れません。`strict` が `true` の場合、NULL 引数を
+> 含む行は関数を呼び出さずに NULL を返します。それ以外の場合、プリミティブ型のパラメータに
+> NULL が渡されるとエラーになります。
+
+> **NOTE**
+>
 > `DECIMAL` パラメータについて、UDF が返す BigDecimal は列の宣言された
 > `(precision, scale)` に従って `RoundingMode.HALF_UP` でスケール調整されてから
 > 列に書き戻されます。スケール調整後の値が宣言された `(precision, scale)` に

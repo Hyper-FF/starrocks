@@ -661,6 +661,14 @@ DROP [GLOBAL] FUNCTION <function_name>(arg_type [, ...]);
 
 > **说明**
 >
+> 对于不带可变参数的 Scalar UDF，`evaluate` 方法中 BOOLEAN、TINYINT、SMALLINT、
+> INT、BIGINT、FLOAT 或 DOUBLE 类型的参数或返回值也可以使用基本类型（`boolean`、
+> `byte`、`short`、`int`、`long`、`float` 或 `double`）。基本类型的参数不能为 NULL：
+> 如果 `strict` 为 `true`，参数中含 NULL 的行直接返回 NULL，不调用函数；否则，
+> 基本类型的参数遇到 NULL 时会返回错误。
+
+> **说明**
+>
 > 对于 `DECIMAL` 参数，UDF 返回的 BigDecimal 在写回列前会按照列声明的
 > `(precision, scale)` 使用 `RoundingMode.HALF_UP` 重新缩放。如果重新缩放后的
 > 值无法装入声明的 `(precision, scale)`，行为由会话变量 `overflow_mode` 决定：

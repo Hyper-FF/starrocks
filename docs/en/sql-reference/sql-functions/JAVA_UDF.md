@@ -681,6 +681,15 @@ For more information, see [DROP FUNCTION](../sql-statements/Function/DROP_FUNCTI
 
 > **NOTE**
 >
+> In the `evaluate` method of a scalar UDF that does not take variable arguments,
+> a BOOLEAN, TINYINT, SMALLINT, INT, BIGINT, FLOAT, or DOUBLE parameter or return
+> value can also use the primitive type (`boolean`, `byte`, `short`, `int`, `long`,
+> `float`, or `double`). A primitive parameter cannot be NULL: if `strict` is
+> `true`, a row with a NULL argument returns NULL without calling the function;
+> otherwise, a NULL argument for a primitive parameter returns an error.
+
+> **NOTE**
+>
 > For `DECIMAL` parameters, BigDecimal values produced by the UDF are rescaled
 > to the column's declared `(precision, scale)` using `RoundingMode.HALF_UP`
 > before they are written back. If the rescaled value does not fit in the
