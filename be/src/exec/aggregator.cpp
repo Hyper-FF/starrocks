@@ -319,7 +319,9 @@ Status Aggregator::open(RuntimeState* state) {
                                                _agg_fn_ctxs[i], fn.cloud_configuration, use_cache,
                                                use_cache ? &cache_hit : nullptr);
                         if (st.ok()) {
-                            get_java_udaf_context(_agg_fn_ctxs[i])->strict = fn.__isset.strict && fn.strict;
+                            auto* udaf_ctx = get_java_udaf_context(_agg_fn_ctxs[i]);
+                            udaf_ctx->name = fn.name.function_name;
+                            udaf_ctx->strict = fn.__isset.strict && fn.strict;
                         }
                     }
                     if (use_cache) {

@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -244,6 +245,8 @@ struct JavaUDAFUniqueContext {
     std::unique_ptr<DirectByteBuffer> buffer;
     std::vector<uint8_t> buffer_data;
 
+    // The SQL name of the function, for error messages.
+    std::string name;
     // Created with "strict" = "true" (TFunction.strict): rows with a NULL argument are not passed to update().
     bool strict = false;
     // Arguments (0-based, after the State) that update() takes as a primitive type (int, ...), which cannot

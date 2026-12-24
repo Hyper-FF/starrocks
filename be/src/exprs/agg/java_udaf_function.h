@@ -334,8 +334,8 @@ protected:
         }
         for (size_t arg : udf_ctxs->primitive_args) {
             if (udf_argument_has_null(columns[arg])) {
-                auto st = null_for_primitive_parameter("Java UDAF", "update", arg);
-                SET_FUNCTION_CONTEXT_ERR(st, ctx);
+                auto st = null_for_primitive_parameter("Java UDAF " + udf_ctxs->name, "update", arg);
+                ctx->set_error(std::string(st.message()).c_str());
                 return false;
             }
         }
