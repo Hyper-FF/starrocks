@@ -110,4 +110,15 @@ StatusOr<ColumnPtr> call_strict_udf(const TypeDescriptor& return_type, const Col
     return output;
 }
 
+bool udf_argument_has_null(const ColumnPtr& column) {
+    if (column->only_null()) {
+        return true;
+    }
+    if (column->is_constant() || !column->is_nullable() || !column->has_null()) {
+        return false;
+    }
+    // has_null() can stay true after the NULL rows are filtered out.
+    return down_cast<const NullableColumn*>(column.get())->null_count() > 0;
+}
+
 } // namespace starrocks

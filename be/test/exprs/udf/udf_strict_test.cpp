@@ -26,6 +26,7 @@
 #include "column/const_column.h"
 #include "column/fixed_length_column.h"
 #include "column/nullable_column.h"
+#include "gutil/casts.h"
 #include "types/type_descriptor.h"
 
 namespace starrocks {
@@ -210,6 +211,20 @@ TEST(StrictUdfTest, ErrorsAreReturned) {
     status = call_strict_udf(kBigint, columns, 3, too_short).status();
     EXPECT_TRUE(status.is_internal_error());
     EXPECT_NE(std::string::npos, status.message().find("UDF returned 1 rows for 2 rows without NULL arguments"));
+}
+
+TEST(StrictUdfTest, ArgumentHasNull) {
+    EXPECT_TRUE(udf_argument_has_null(bigints({1, std::nullopt, 3})));
+    EXPECT_FALSE(udf_argument_has_null(bigints({1, 2, 3})));
+    EXPECT_FALSE(udf_argument_has_null(Int64Column::create(3, 7)));
+    EXPECT_TRUE(udf_argument_has_null(ColumnHelper::create_const_null_column(3)));
+    EXPECT_FALSE(udf_argument_has_null(ConstColumn::create(bigints({7}), 3)));
+
+    // has_null() may still say true when no row is NULL.
+    auto no_nulls = bigints({1, 2, 3});
+    down_cast<NullableColumn*>(no_nulls->as_mutable_raw_ptr())->set_has_null(true);
+    ASSERT_TRUE(no_nulls->has_null());
+    EXPECT_FALSE(udf_argument_has_null(no_nulls));
 }
 
 } // namespace starrocks

@@ -14,6 +14,8 @@
 
 #include "exprs/java_function_call_expr.h"
 
+#include <fmt/format.h>
+
 #include <any>
 #include <functional>
 #include <memory>
@@ -94,7 +96,7 @@ struct UDFFunctionCallHelper {
             return ColumnHelper::create_const_null_column(num_rows);
         }
         auto& helper = JVMFunctionHelper::getInstance();
-        DCHECK(call_desc->method_desc[0].is_box);
+        // A primitive return value (int, ...) is boxed by the call stub, so the result is always a boxed array.
         const auto& return_type = ctx->get_return_type();
         auto res = ColumnHelper::create_column(return_type, true);
 
@@ -128,6 +130,19 @@ StatusOr<ColumnPtr> JavaFunctionCallExpr::evaluate_checked(ExprContext* context,
         ASSIGN_OR_RETURN(columns[i], _children[i]->evaluate_checked(context, ptr));
     }
     const size_t num_rows = ptr != nullptr ? ptr->num_rows() : 1;
+    if (!_strict) {
+        // A strict function skips the rows with a NULL argument; any other function cannot pass a NULL to a
+        // primitive parameter.
+        for (size_t arg : _primitive_args) {
+            if (udf_argument_has_null(columns[arg])) {
+                return Status::InvalidArgument(fmt::format(
+                        "Java UDF {} got NULL for argument {}, which its evaluate method takes as a primitive type. "
+                        "Use the boxed type (for example Integer for int) to accept NULL, or create the function "
+                        "with \"strict\" = \"true\" to return NULL for it",
+                        _fn.name.function_name, arg + 1));
+            }
+        }
+    }
     FunctionContext* fn_ctx = context->fn_context(_fn_context_index);
     StatusOr<ColumnPtr> res;
     auto call_udf = [&]() {
@@ -318,6 +333,16 @@ Status JavaFunctionCallExpr::open(RuntimeState* state, ExprContext* context,
         _call_helper = std::make_shared<UDFFunctionCallHelper>();
         _call_helper->fn_desc = _func_desc.get();
         _call_helper->call_desc = _func_desc->evaluate.get();
+        // The arguments that evaluate() takes as a primitive (int, ...), which cannot hold NULL.
+        _primitive_args.clear();
+        if (!_fn.has_var_args) {
+            const auto& method_desc = _func_desc->evaluate->method_desc;
+            for (size_t i = 1; i < method_desc.size(); ++i) {
+                if (!method_desc[i].is_box) {
+                    _primitive_args.push_back(i - 1);
+                }
+            }
+        }
     }
     return Status::OK();
 }

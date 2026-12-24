@@ -14,6 +14,7 @@
 
 #pragma once
 #include <memory>
+#include <vector>
 
 #include "common/object_pool.h"
 #include "exprs/expr.h"
@@ -44,6 +45,8 @@ private:
     std::shared_ptr<UDFFunctionCallHelper> _call_helper;
     // Created with "strict" = "true": rows with a NULL argument are not passed to the UDF.
     bool _strict = false;
+    // Arguments (0-based) that evaluate() takes as a primitive type; set in open().
+    std::vector<size_t> _primitive_args;
     bool _is_returning_random_value = false;
 };
 } // namespace starrocks

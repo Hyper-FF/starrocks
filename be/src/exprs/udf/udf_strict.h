@@ -35,4 +35,7 @@ using UdfBatchCall = std::function<StatusOr<ColumnPtr>(const Columns& columns, s
 StatusOr<ColumnPtr> call_strict_udf(const TypeDescriptor& return_type, const Columns& columns, size_t num_rows,
                                     const UdfBatchCall& call);
 
+// Whether a row of the UDF argument `column` is NULL.
+bool udf_argument_has_null(const ColumnPtr& column);
+
 } // namespace starrocks

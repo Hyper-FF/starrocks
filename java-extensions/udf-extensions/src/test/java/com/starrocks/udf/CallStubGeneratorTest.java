@@ -161,6 +161,43 @@ public class CallStubGeneratorTest {
         }
     }
     
+    public static class PrimitiveScalar {
+        public double evaluate(int a, long b, double c, boolean d, String e) {
+            return d ? a + b + c + e.length() : -1;
+        }
+    }
+
+    @Test
+    public void testScalarCallStubWithPrimitives() throws Exception {
+        Class<?> clazz = PrimitiveScalar.class;
+        final String genClassName = CallStubGenerator.CLAZZ_NAME.replace("/", ".");
+        Method m = clazz.getMethod("evaluate", int.class, long.class, double.class, boolean.class, String.class);
+        ClassLoader classLoader = new TestClassLoader(genClassName, CallStubGenerator.generateScalarCallStub(clazz, m));
+        Method batchCall = getFirstMethod(classLoader.loadClass(genClassName), "batchCallV");
+        // The columns are boxed arrays, as the BE passes them; the result is boxed too.
+        Assertions.assertArrayEquals(new Class<?>[] {int.class, PrimitiveScalar.class, Integer[].class,
+                Long[].class, Double[].class, Boolean[].class, String[].class}, batchCall.getParameterTypes());
+        Assertions.assertEquals(Double[].class, batchCall.getReturnType());
+
+        int rows = 1000;
+        Integer[] a = new Integer[rows];
+        Long[] b = new Long[rows];
+        Double[] c = new Double[rows];
+        Boolean[] d = new Boolean[rows];
+        String[] e = new String[rows];
+        for (int i = 0; i < rows; i++) {
+            a[i] = i;
+            b[i] = (long) Integer.MAX_VALUE + i;
+            c[i] = i / 2.0;
+            d[i] = i % 3 != 0;
+            e[i] = "x".repeat(i % 5);
+        }
+        Double[] res = (Double[]) batchCall.invoke(null, rows, new PrimitiveScalar(), a, b, c, d, e);
+        for (int i = 0; i < rows; i++) {
+            Assertions.assertEquals(new PrimitiveScalar().evaluate(a[i], b[i], c[i], d[i], e[i]), res[i]);
+        }
+    }
+
     @Test
     public void testScalarCallStub()
             throws NoSuchMethodException, ClassNotFoundException, InvocationTargetException, IllegalAccessException {

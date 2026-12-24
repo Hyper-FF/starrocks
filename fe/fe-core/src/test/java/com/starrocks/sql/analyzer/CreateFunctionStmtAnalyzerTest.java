@@ -2167,4 +2167,74 @@ public class CreateFunctionStmtAnalyzerTest {
             Config.enable_udf = false;
         }
     }
+
+    public static class PrimitiveEval {
+        public int evaluate(int a, Integer b) {
+            return a + b;
+        }
+    }
+
+    public static class PrimitiveReturnEval {
+        public long evaluate(Long a) {
+            return a == null ? -1 : a;
+        }
+    }
+
+    public static class PrimitiveVarargsEval {
+        public int evaluate(int... values) {
+            return values.length;
+        }
+    }
+
+    private CreateFunctionStmt analyzeJavaUdf(Class<?> clazz, String ret, String args, String strictProperty) {
+        Config.enable_udf = true;
+        mockClazz(clazz);
+        String sql = buildFunction(ret, args);
+        if (strictProperty != null) {
+            sql = sql.replace("\"type\" = \"StarrocksJar\",", "\"type\" = \"StarrocksJar\", " + strictProperty + ",");
+        }
+        CreateFunctionStmt stmt = (CreateFunctionStmt) com.starrocks.sql.parser.SqlParser.parse(sql, 32).get(0);
+        new CreateFunctionAnalyzer().analyze(stmt, connectContext);
+        return stmt;
+    }
+
+    @Test
+    public void testJavaPrimitiveTypes() {
+        try {
+            // A primitive parameter does not change "strict": a NULL for it is an error at run time unless the
+            // function is strict.
+            Assertions.assertFalse(analyzeJavaUdf(PrimitiveEval.class, "int", "int, int", null)
+                    .getFunction().isStrict());
+            Assertions.assertFalse(analyzeJavaUdf(PrimitiveEval.class, "int", "int, int", "\"strict\" = \"false\"")
+                    .getFunction().isStrict());
+            Assertions.assertTrue(analyzeJavaUdf(PrimitiveEval.class, "int", "int, int", "\"strict\" = \"true\"")
+                    .getFunction().isStrict());
+            Assertions.assertFalse(analyzeJavaUdf(PrimitiveReturnEval.class, "bigint", "bigint", null)
+                    .getFunction().isStrict());
+        } finally {
+            Config.enable_udf = false;
+        }
+    }
+
+    @Test
+    public void testJavaPrimitiveTypeMustMatch() {
+        try {
+            SemanticException e = assertThrows(SemanticException.class,
+                    () -> analyzeJavaUdf(PrimitiveEval.class, "int", "bigint, int", null));
+            Assertions.assertTrue(e.getMessage().contains("[int] type does not match java.lang.Long"),
+                    e.getMessage());
+            e = assertThrows(SemanticException.class,
+                    () -> analyzeJavaUdf(PrimitiveEval.class, "bigint", "int, int", null));
+            Assertions.assertTrue(e.getMessage().contains("type does not match java.lang.Long"), e.getMessage());
+            e = assertThrows(SemanticException.class,
+                    () -> analyzeJavaUdf(PrimitiveEval.class, "int", "string, int", null));
+            Assertions.assertTrue(e.getMessage().contains("type does not match java.lang.String"), e.getMessage());
+            // Varargs keep boxed types only.
+            e = assertThrows(SemanticException.class,
+                    () -> analyzeJavaUdf(PrimitiveVarargsEval.class, "int", "int, ...", null));
+            Assertions.assertTrue(e.getMessage().contains("type does not match java.lang.Integer"), e.getMessage());
+        } finally {
+            Config.enable_udf = false;
+        }
+    }
 }
