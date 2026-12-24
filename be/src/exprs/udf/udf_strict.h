@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <string_view>
 
 #include "column/column.h"
 #include "common/statusor.h"
@@ -35,7 +36,19 @@ using UdfBatchCall = std::function<StatusOr<ColumnPtr>(const Columns& columns, s
 StatusOr<ColumnPtr> call_strict_udf(const TypeDescriptor& return_type, const Columns& columns, size_t num_rows,
                                     const UdfBatchCall& call);
 
+// Sets `null_rows` (1 = NULL) to the rows that have a NULL in any of `columns`, and returns true; when no row
+// has one, leaves `null_rows` empty and returns false.
+bool find_rows_with_null_argument(const Column* const* columns, size_t num_columns, size_t num_rows, Filter* null_rows);
+
+// The rows of `columns` that `null_rows` (from find_rows_with_null_argument) does not mark, as columns that are
+// not nullable; constant columns stay constant.
+Columns select_rows_without_null(const Column* const* columns, size_t num_columns, const Filter& null_rows);
+
 // Whether a row of the UDF argument `column` is NULL.
-bool udf_argument_has_null(const ColumnPtr& column);
+bool udf_argument_has_null(const Column* column);
+
+// The error for a NULL given to function `name`, which is not strict, for argument `arg` (0-based) that its
+// Java method `method` takes as a primitive type (int, ...).
+Status null_for_primitive_parameter(std::string_view name, std::string_view method, size_t arg);
 
 } // namespace starrocks

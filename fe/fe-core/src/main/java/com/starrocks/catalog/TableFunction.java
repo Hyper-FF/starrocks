@@ -262,6 +262,10 @@ public class TableFunction extends Function {
         if (getInputType() != null && !getInputType().isEmpty()) {
             props.put(CreateFunctionStmt.INPUT_TYPE, getInputType());
         }
+        // Not strict is the default; only emit the property when strict.
+        if (isStrict()) {
+            props.put(CreateFunctionStmt.STRICT_KEY, "true");
+        }
         return props;
     }
 
@@ -273,6 +277,9 @@ public class TableFunction extends Function {
         properties.put(CreateFunctionStmt.MD5_CHECKSUM, checksum);
         properties.put(CreateFunctionStmt.SYMBOL_KEY, symbolName);
         properties.put(CreateFunctionStmt.TYPE_KEY, getBinaryType().name());
+        if (isStrict()) {
+            properties.put(CreateFunctionStmt.STRICT_KEY, "true");
+        }
         return new Gson().toJson(properties);
     }
 

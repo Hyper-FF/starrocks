@@ -243,6 +243,12 @@ struct JavaUDAFUniqueContext {
     std::unique_ptr<UDAFFunction> _func;
     std::unique_ptr<DirectByteBuffer> buffer;
     std::vector<uint8_t> buffer_data;
+
+    // Created with "strict" = "true" (TFunction.strict): rows with a NULL argument are not passed to update().
+    bool strict = false;
+    // Arguments (0-based, after the State) that update() takes as a primitive type (int, ...), which cannot
+    // hold NULL.
+    std::vector<size_t> primitive_args;
 };
 
 // Java UDAF lifecycle management based on FunctionContext::FRAGMENT_LOCAL state.

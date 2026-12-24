@@ -14,8 +14,6 @@
 
 #include "exprs/java_function_call_expr.h"
 
-#include <fmt/format.h>
-
 #include <any>
 #include <functional>
 #include <memory>
@@ -134,12 +132,8 @@ StatusOr<ColumnPtr> JavaFunctionCallExpr::evaluate_checked(ExprContext* context,
         // A strict function skips the rows with a NULL argument; any other function cannot pass a NULL to a
         // primitive parameter.
         for (size_t arg : _primitive_args) {
-            if (udf_argument_has_null(columns[arg])) {
-                return Status::InvalidArgument(fmt::format(
-                        "Java UDF {} got NULL for argument {}, which its evaluate method takes as a primitive type. "
-                        "Use the boxed type (for example Integer for int) to accept NULL, or create the function "
-                        "with \"strict\" = \"true\" to return NULL for it",
-                        _fn.name.function_name, arg + 1));
+            if (udf_argument_has_null(columns[arg].get())) {
+                return null_for_primitive_parameter("Java UDF " + _fn.name.function_name, "evaluate", arg);
             }
         }
     }

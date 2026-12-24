@@ -214,17 +214,17 @@ TEST(StrictUdfTest, ErrorsAreReturned) {
 }
 
 TEST(StrictUdfTest, ArgumentHasNull) {
-    EXPECT_TRUE(udf_argument_has_null(bigints({1, std::nullopt, 3})));
-    EXPECT_FALSE(udf_argument_has_null(bigints({1, 2, 3})));
-    EXPECT_FALSE(udf_argument_has_null(Int64Column::create(3, 7)));
-    EXPECT_TRUE(udf_argument_has_null(ColumnHelper::create_const_null_column(3)));
-    EXPECT_FALSE(udf_argument_has_null(ConstColumn::create(bigints({7}), 3)));
+    EXPECT_TRUE(udf_argument_has_null(bigints({1, std::nullopt, 3}).get()));
+    EXPECT_FALSE(udf_argument_has_null(bigints({1, 2, 3}).get()));
+    EXPECT_FALSE(udf_argument_has_null(Int64Column::create(3, 7).get()));
+    EXPECT_TRUE(udf_argument_has_null(ColumnHelper::create_const_null_column(3).get()));
+    EXPECT_FALSE(udf_argument_has_null(ConstColumn::create(bigints({7}), 3).get()));
 
     // has_null() may still say true when no row is NULL.
     auto no_nulls = bigints({1, 2, 3});
     down_cast<NullableColumn*>(no_nulls->as_mutable_raw_ptr())->set_has_null(true);
     ASSERT_TRUE(no_nulls->has_null());
-    EXPECT_FALSE(udf_argument_has_null(no_nulls));
+    EXPECT_FALSE(udf_argument_has_null(no_nulls.get()));
 }
 
 } // namespace starrocks

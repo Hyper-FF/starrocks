@@ -114,21 +114,18 @@ public class CallStubGenerator {
             }
         }
 
-        // Original non-varargs implementation (unchanged).
+        // Non-varargs. A primitive parameter (int, ...) gets a column of its boxed type and is unboxed for the
+        // call: the BE passes no NULL to it, since it skips such rows of a strict function and fails any other.
         private void genNonVarargs() {
             final Parameter[] parameters = udafUpdate.getParameters();
             StringBuilder desc = new StringBuilder("(");
             desc.append("I");
             desc.append(Type.getDescriptor(udafClazz));
             for (int i = 0; i < parameters.length; i++) {
-                final Class<?> type = parameters[i].getType();
-                if (type.isPrimitive()) {
-                    throw new UnsupportedOperationException("Unsupported Primitive Type:" + type.getTypeName());
-                }
                 if (i > 0) {
                     desc.append("[");
                 }
-                desc.append(Type.getDescriptor(type));
+                desc.append(Type.getDescriptor(boxed(parameters[i].getType())));
             }
 
             final Class<?> returnType = udafUpdate.getReturnType();
@@ -167,6 +164,7 @@ public class CallStubGenerator {
                 batchCall.visitVarInsn(ALOAD, i);
                 batchCall.visitVarInsn(ILOAD, iIdx);
                 batchCall.visitInsn(AALOAD);
+                unbox(batchCall, parameters[i - 2].getType());
             }
 
             batchCall.visitMethodInsn(INVOKEVIRTUAL, Type.getInternalName(udafClazz), udafUpdate.getName(),
@@ -183,7 +181,8 @@ public class CallStubGenerator {
             final Label l5 = new Label();
             batchCall.visitLabel(l5);
             int callStubInputParameters = 3 + parameters.length;
-            batchCall.visitMaxs(callStubInputParameters, callStubInputParameters + 1);
+            // An unboxed long or double takes two stack slots.
+            batchCall.visitMaxs(callStubInputParameters + parameters.length, callStubInputParameters + 1);
             batchCall.visitEnd();
         }
 

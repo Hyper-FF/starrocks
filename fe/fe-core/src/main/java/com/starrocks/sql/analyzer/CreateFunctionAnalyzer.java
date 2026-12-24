@@ -219,9 +219,9 @@ public class CreateFunctionAnalyzer {
             ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
                     "'" + CreateFunctionStmt.STRICT_KEY + "' must be 'true' or 'false', but was '" + value + "'");
         }
-        if (!stmt.isScalar()) {
+        if ("true".equalsIgnoreCase(stmt.getProperties().get(CreateFunctionStmt.IS_ANALYTIC_NAME))) {
             ErrorReport.reportSemanticException(ErrorCode.ERR_COMMON_ERROR,
-                    "'" + CreateFunctionStmt.STRICT_KEY + "' = 'true' is only supported for scalar functions");
+                    "'" + CreateFunctionStmt.STRICT_KEY + "' = 'true' is not supported for window functions");
         }
         return true;
     }
@@ -548,7 +548,13 @@ public class CreateFunctionAnalyzer {
                 mainClass.checkVarargsParameters(method, argsDef.getArgTypes(), 1);
             } else {
                 for (int i = 0; i < argsDef.getArgTypes().length; i++) {
-                    mainClass.checkParamUdfType(method, argsDef.getArgTypes()[i], method.getParameters()[i + 1]);
+                    Parameter p = method.getParameters()[i + 1];
+                    if (p.getType().isPrimitive()) {
+                        mainClass.checkPrimitiveScalarUdfType(method, argsDef.getArgTypes()[i], p.getType(),
+                                p.getName());
+                    } else {
+                        mainClass.checkParamUdfType(method, argsDef.getArgTypes()[i], p);
+                    }
                 }
             }
         }
@@ -663,8 +669,13 @@ public class CreateFunctionAnalyzer {
             } else {
                 for (int i = 0; i < method.getParameters().length; i++) {
                     Parameter p = method.getParameters()[i];
-                    mainClass.checkScalarUdfType(method, argsDef.getArgTypes()[i], p.getType(),
-                            p.getParameterizedType(), p.getName());
+                    if (p.getType().isPrimitive()) {
+                        mainClass.checkPrimitiveScalarUdfType(method, argsDef.getArgTypes()[i], p.getType(),
+                                p.getName());
+                    } else {
+                        mainClass.checkScalarUdfType(method, argsDef.getArgTypes()[i], p.getType(),
+                                p.getParameterizedType(), p.getName());
+                    }
                 }
             }
         }
@@ -867,7 +878,8 @@ public class CreateFunctionAnalyzer {
             checkScalarUdfType(method, expType, ptype, ptype, pname);
         }
 
-        // int for INT, double for DOUBLE, ...: only for the parameters and the return value of a scalar UDF.
+        // int for INT, double for DOUBLE, ...: for the parameters that take the values of the SQL arguments (and the
+        // return value of a scalar UDF), when they are not variable arguments.
         private void checkPrimitiveScalarUdfType(Method method, Type expType, Class<?> ptype, String pname) {
             Class<?> cls = expType instanceof ScalarType
                     ? PRIMITIVE_TYPE_TO_JAVA_CLASS_TYPE.get(((ScalarType) expType).getPrimitiveType()) : null;

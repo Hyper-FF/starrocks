@@ -318,6 +318,9 @@ Status Aggregator::open(RuntimeState* state) {
                         st = init_udaf_context(fn.fid, fn.hdfs_location, fn.checksum, fn.aggregate_fn.symbol,
                                                _agg_fn_ctxs[i], fn.cloud_configuration, use_cache,
                                                use_cache ? &cache_hit : nullptr);
+                        if (st.ok()) {
+                            get_java_udaf_context(_agg_fn_ctxs[i])->strict = fn.__isset.strict && fn.strict;
+                        }
                     }
                     if (use_cache) {
                         if (cache_hit) {

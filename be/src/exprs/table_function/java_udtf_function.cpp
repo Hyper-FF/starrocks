@@ -17,6 +17,7 @@
 #include <memory>
 #include <utility>
 
+#include "base/simd/simd.h"
 #include "base/utility/defer_op.h"
 #include "column/array_column.h"
 #include "column/column_helper.h"
@@ -29,6 +30,7 @@
 #include "exprs/udf/java/java_data_converter.h"
 #include "exprs/udf/java/java_udf.h"
 #include "exprs/udf/java/java_udf_reflection.h"
+#include "exprs/udf/udf_strict.h"
 #include "gutil/casts.h"
 #include "jni.h"
 #include "platform/user_function_cache.h"
@@ -45,11 +47,14 @@ const TableFunction* getJavaUDTFFunction() {
 
 class JavaUDTFState : public TableFunctionState {
 public:
-    JavaUDTFState(std::string libpath, std::string symbol, std::vector<TypeDescriptor> type_desc, const TTypeDesc& desc)
+    JavaUDTFState(std::string libpath, std::string symbol, std::vector<TypeDescriptor> type_desc, const TTypeDesc& desc,
+                  std::string name, bool strict)
             : _libpath(std::move(libpath)),
               _symbol(std::move(symbol)),
               _arg_type_descs(std::move(type_desc)),
-              _ret_type(TypeDescriptor::from_thrift(desc)) {}
+              _ret_type(TypeDescriptor::from_thrift(desc)),
+              _name(std::move(name)),
+              _strict(strict) {}
 
     ~JavaUDTFState() override = default;
 
@@ -73,6 +78,29 @@ public:
     }
     jobject return_type_desc_handle() const { return _process_type_descs.ret.handle(); }
 
+    // Before process(): for a strict function, sets `null_rows` (1 = skip) to the rows with a NULL argument, or
+    // leaves it empty when there is none. For any other function, a NULL for a primitive parameter is an error.
+    Status check_null_arguments(const Columns& columns, size_t num_rows, Filter* null_rows) const {
+        null_rows->clear();
+        std::vector<const Column*> raw_columns;
+        raw_columns.reserve(columns.size());
+        for (const auto& column : columns) {
+            raw_columns.push_back(column.get());
+        }
+        if (_strict) {
+            find_rows_with_null_argument(raw_columns.data(), raw_columns.size(), num_rows, null_rows);
+            return Status::OK();
+        }
+        // method_desc of process(...): [return, arg0, arg1, ...].
+        const auto& method_desc = _process->method_desc;
+        for (size_t i = 1; i < method_desc.size() && i <= raw_columns.size(); ++i) {
+            if (!method_desc[i].is_box && udf_argument_has_null(raw_columns[i - 1])) {
+                return null_for_primitive_parameter("Java UDTF " + _name, "process", i - 1);
+            }
+        }
+        return Status::OK();
+    }
+
 private:
     std::string _libpath;
     std::string _symbol;
@@ -85,6 +113,9 @@ private:
     std::vector<TypeDescriptor> _arg_type_descs;
     TypeDescriptor _ret_type;
     JavaUdfMethodTypeDescs _process_type_descs;
+    std::string _name;
+    // Created with "strict" = "true" (TFunction.strict): rows with a NULL argument are not passed to process().
+    bool _strict;
 };
 
 Status JavaUDTFState::open() {
@@ -144,7 +175,8 @@ Status JavaUDTFFunction::init(const TFunction& fn, TableFunctionState** state) c
     for (auto& type : fn.arg_types) {
         arg_typedescs.push_back(TypeDescriptor::from_thrift(type));
     }
-    *state = new JavaUDTFState(std::move(libpath), fn.table_fn.symbol, arg_typedescs, fn.table_fn.ret_types[0]);
+    *state = new JavaUDTFState(std::move(libpath), fn.table_fn.symbol, arg_typedescs, fn.table_fn.ret_types[0],
+                               fn.name.function_name, fn.__isset.strict && fn.strict);
     return Status::OK();
 }
 
@@ -253,7 +285,18 @@ std::pair<Columns, UInt32Column::Ptr> JavaUDTFFunction::process(RuntimeState* ru
         return {};
     }
 
+    Filter null_rows;
+    if (auto st = stateUDTF->check_null_arguments(cols, num_rows, &null_rows); !st.ok()) {
+        state->set_status(st);
+        return {};
+    }
+
     for (int i = 0; i < num_rows; ++i) {
+        if (!null_rows.empty() && null_rows[i]) {
+            // A row with a NULL argument of a strict function produces no rows.
+            rets[i] = nullptr;
+            continue;
+        }
         DeferOp defer = DeferOp([&]() {
             for (int j = 0; j < num_cols; ++j) {
                 release_jvalue(stateUDTF->method_process()->method_desc[j + 1].is_box, call_stack[j]);
@@ -307,8 +350,30 @@ public:
         DeferOp defer = DeferOp([&]() { env->PopLocalFrame(nullptr); });
         env->PushLocalFrame(static_cast<int>(num_rows) + 16);
 
+        // For a strict function, only the rows without a NULL argument are passed to process(); the others
+        // produce no rows.
+        Filter null_rows;
+        Status st = stateUDTF->check_null_arguments(cols, num_rows, &null_rows);
+        if (!st.ok()) {
+            state->set_status(st);
+            return {};
+        }
+        Columns kept;
+        size_t num_input_rows = num_rows;
+        if (!null_rows.empty()) {
+            num_input_rows = num_rows - SIMD::count_nonzero(null_rows);
+            if (num_input_rows == 0) {
+                return emit_udtf_rows(env, runtime_state, stateUDTF, rets, num_rows);
+            }
+            std::vector<const Column*> raw_columns;
+            for (const auto& col : cols) {
+                raw_columns.push_back(col.get());
+            }
+            kept = select_rows_without_null(raw_columns.data(), raw_columns.size(), null_rows);
+        }
+
         ExportedArrowBatch input;
-        Status st = input.export_columns(num_rows, cols, stateUDTF->arg_type_descs().data());
+        st = input.export_columns(num_input_rows, null_rows.empty() ? cols : kept, stateUDTF->arg_type_descs().data());
         if (!st.ok()) {
             state->set_status(st);
             return {};
@@ -332,13 +397,13 @@ public:
             return {};
         }
         int result_len = result != nullptr ? env->GetArrayLength(result) : 0;
-        if (result_len != static_cast<int>(num_rows)) {
+        if (result_len != static_cast<int>(num_input_rows)) {
             state->set_status(Status::InternalError(
-                    fmt::format("arrow UDTF process() returned {} rows, expected {}", result_len, num_rows)));
+                    fmt::format("arrow UDTF process() returned {} rows, expected {}", result_len, num_input_rows)));
             return {};
         }
-        for (int i = 0; i < num_rows; ++i) {
-            rets[i] = env->GetObjectArrayElement(result, i);
+        for (int i = 0, from = 0; i < num_rows; ++i) {
+            rets[i] = null_rows.empty() || !null_rows[i] ? env->GetObjectArrayElement(result, from++) : nullptr;
         }
         return emit_udtf_rows(env, runtime_state, stateUDTF, rets, num_rows);
     }

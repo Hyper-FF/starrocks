@@ -28,61 +28,80 @@
 
 namespace starrocks {
 
-StatusOr<ColumnPtr> call_strict_udf(const TypeDescriptor& return_type, const Columns& columns, size_t num_rows,
-                                    const UdfBatchCall& call) {
-    // null_rows[i] is 1 when row i has a NULL argument.
-    Filter null_rows;
-    for (const auto& column : columns) {
+bool find_rows_with_null_argument(const Column* const* columns, size_t num_columns, size_t num_rows,
+                                  Filter* null_rows) {
+    null_rows->clear();
+    for (size_t c = 0; c < num_columns; ++c) {
+        const Column* column = columns[c];
         if (column->only_null()) {
-            return ColumnHelper::create_const_null_column(num_rows);
+            null_rows->assign(num_rows, 1);
+            return true;
         }
         if (column->is_constant() || !column->is_nullable() || !column->has_null()) {
             continue;
         }
-        const auto nulls = down_cast<const NullableColumn*>(column.get())->immutable_null_column_data();
-        if (null_rows.empty()) {
-            null_rows.assign(num_rows, 0);
+        const auto nulls = down_cast<const NullableColumn*>(column)->immutable_null_column_data();
+        if (null_rows->empty()) {
+            null_rows->assign(num_rows, 0);
         }
         for (size_t i = 0; i < num_rows; ++i) {
-            null_rows[i] |= nulls[i];
+            (*null_rows)[i] |= nulls[i];
         }
     }
-    if (null_rows.empty()) {
+    if (!null_rows->empty() && SIMD::count_nonzero(*null_rows) == 0) {
+        null_rows->clear();
+    }
+    return !null_rows->empty();
+}
+
+Columns select_rows_without_null(const Column* const* columns, size_t num_columns, const Filter& null_rows) {
+    std::vector<uint32_t> kept_rows;
+    kept_rows.reserve(null_rows.size());
+    for (uint32_t i = 0; i < null_rows.size(); ++i) {
+        if (!null_rows[i]) {
+            kept_rows.push_back(i);
+        }
+    }
+    Columns kept;
+    kept.reserve(num_columns);
+    for (size_t c = 0; c < num_columns; ++c) {
+        const Column* column = columns[c];
+        if (column->is_constant()) {
+            ColumnPtr value = down_cast<const ConstColumn*>(column)->data_column();
+            if (value->is_nullable()) {
+                value = down_cast<const NullableColumn*>(value.get())->data_column();
+            }
+            kept.emplace_back(ConstColumn::create(value, kept_rows.size()));
+        } else {
+            const Column* data = ColumnHelper::get_data_column(column);
+            auto selected = data->clone_empty();
+            selected->append_selective(*data, kept_rows);
+            kept.emplace_back(std::move(selected));
+        }
+    }
+    return kept;
+}
+
+StatusOr<ColumnPtr> call_strict_udf(const TypeDescriptor& return_type, const Columns& columns, size_t num_rows,
+                                    const UdfBatchCall& call) {
+    std::vector<const Column*> raw_columns;
+    raw_columns.reserve(columns.size());
+    for (const auto& column : columns) {
+        raw_columns.push_back(column.get());
+    }
+    // null_rows[i] is 1 when row i has a NULL argument.
+    Filter null_rows;
+    if (!find_rows_with_null_argument(raw_columns.data(), raw_columns.size(), num_rows, &null_rows)) {
         return call(columns, num_rows);
     }
     const size_t num_nulls = SIMD::count_nonzero(null_rows);
-    if (num_nulls == 0) {
-        return call(columns, num_rows);
-    }
     if (num_nulls == num_rows) {
         return ColumnHelper::create_const_null_column(num_rows);
     }
 
     // The rows without a NULL argument, without their (all zero) null flags.
     const size_t num_kept = num_rows - num_nulls;
-    std::vector<uint32_t> kept_rows;
-    kept_rows.reserve(num_kept);
-    for (uint32_t i = 0; i < num_rows; ++i) {
-        if (!null_rows[i]) {
-            kept_rows.push_back(i);
-        }
-    }
-    Columns kept;
-    kept.reserve(columns.size());
-    for (const auto& column : columns) {
-        if (column->is_constant()) {
-            ColumnPtr value = down_cast<const ConstColumn*>(column.get())->data_column();
-            if (value->is_nullable()) {
-                value = down_cast<const NullableColumn*>(value.get())->data_column();
-            }
-            kept.emplace_back(ConstColumn::create(value, num_kept));
-        } else {
-            const Column* data = ColumnHelper::get_data_column(column.get());
-            auto selected = data->clone_empty();
-            selected->append_selective(*data, kept_rows);
-            kept.emplace_back(std::move(selected));
-        }
-    }
+    Columns kept = select_rows_without_null(raw_columns.data(), raw_columns.size(), null_rows);
 
     ASSIGN_OR_RETURN(auto result, call(kept, num_kept));
     result = ColumnHelper::unfold_const_column(return_type, num_kept, result);
@@ -110,7 +129,7 @@ StatusOr<ColumnPtr> call_strict_udf(const TypeDescriptor& return_type, const Col
     return output;
 }
 
-bool udf_argument_has_null(const ColumnPtr& column) {
+bool udf_argument_has_null(const Column* column) {
     if (column->only_null()) {
         return true;
     }
@@ -118,7 +137,15 @@ bool udf_argument_has_null(const ColumnPtr& column) {
         return false;
     }
     // has_null() can stay true after the NULL rows are filtered out.
-    return down_cast<const NullableColumn*>(column.get())->null_count() > 0;
+    return down_cast<const NullableColumn*>(column)->null_count() > 0;
+}
+
+Status null_for_primitive_parameter(std::string_view name, std::string_view method, size_t arg) {
+    return Status::InvalidArgument(
+            fmt::format("{} got NULL for argument {}, which its {} method takes as a primitive type. Use the boxed "
+                        "type (for example Integer for int) to accept NULL, or create the function with "
+                        "\"strict\" = \"true\"",
+                        name, arg + 1, method));
 }
 
 } // namespace starrocks

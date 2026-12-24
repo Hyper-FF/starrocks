@@ -132,6 +132,13 @@ static StatusOr<std::shared_ptr<JavaUDAFSharedContext>> build_udaf_shared_contex
 static Status build_udaf_unique_context(std::shared_ptr<JavaUDAFSharedContext> udaf_ctx, FunctionContext* context) {
     auto agg_ctx = std::make_unique<JavaUDAFUniqueContext>();
     agg_ctx->ctx = std::move(udaf_ctx);
+    // method_desc of update(State, ...): [return, State, arg0, arg1, ...].
+    const auto& update_desc = agg_ctx->ctx->update->method_desc;
+    for (size_t i = 2; i < update_desc.size(); ++i) {
+        if (!update_desc[i].is_box) {
+            agg_ctx->primitive_args.push_back(i - 2);
+        }
+    }
 
     // Create a per-aggregator UDAF object instance
     ASSIGN_OR_RETURN(agg_ctx->handle, agg_ctx->ctx->udaf_class.newInstance());
